@@ -1,4 +1,6 @@
+#include "pairs.h"
 #include "ptm.h"
+#include "score.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <math.h>
 #include <sys/sysctl.h>
@@ -145,6 +147,77 @@ static void artifact(int id, const char *name) {
     } else if (!access(src, F_OK))
         gap(id, -1, 0, -1, "artifact-unreadable");
 }
+static void metal_evidence(int id) {
+    if (ptm_int("select reason='score.evidence.changed' from chosen where id=%d", id)) {
+        gap(id, -1, 0, -1, "score-evidence-changed");
+        return;
+    }
+    char src[PATH_MAX], dst[256];
+    char sha[65];
+    snprintf(src, sizeof src, "attempts/%d/metal-result.json", id);
+    if (ptm_hash(src, sha) &&
+        ptm_int("select proof_sha=%Q and exists(select 1 from prefix where attempt=%d and "
+                "kind='metal-seal' and detail=%Q) from chosen where id=%d",
+                sha, id, sha, id))
+        artifact(id, "metal-result.json");
+    else if (ptm_int("select arm_ok from chosen where id=%d", id))
+        gap(id, -1, 0, -1, "metal-seal-unavailable");
+    snprintf(src, sizeof src, "watch/windows/%d.jsonl", id);
+    size_t count = 0;
+    char *windows = ptm_read(src, 16777216, &count);
+    if (windows) {
+        entry(src, windows, count);
+        free(windows);
+    }
+    const char *names[] = {"run.json", "steady.csv", "events.csv", NULL};
+    for (int i = 0; names[i]; i++) {
+        snprintf(src, sizeof src, "attempts/%d/raw/%s", id, names[i]);
+        size_t n = 0;
+        char *data = ptm_read(src, 67108864, &n);
+        if (!data) {
+            if (!access(src, F_OK))
+                gap(id, -1, 0, -1, "raw-unreadable");
+            continue;
+        }
+        snprintf(dst, sizeof dst, "streams/%d/%s", id, names[i]);
+        if (!private_data && i == 0) {
+            char *safe = NULL;
+            if (ptm_score_sanitize(data, &safe) || !safe)
+                gap(id, -1, 0, n, "run-json-private");
+            else
+                entry(dst, safe, strlen(safe));
+            free(safe);
+        } else if (private_data || simulated || ptm_int("select arm_ok from chosen where id=%d", id))
+            entry(dst, data, n);
+        else
+            gap(id, -1, 0, n, "unverified-csv-private");
+        free(data);
+    }
+    if (private_data || simulated) {
+        if (private_data)
+            artifact(id, "metal-input.json");
+        artifact(id, "tests.xml");
+    }
+}
+static void watch_evidence(void) {
+    size_t count = 0;
+    char *first = ptm_read("watch/first-error.json", 65536, &count);
+    if (first) {
+        entry("watch/first-error.json", first, count);
+        free(first);
+    }
+    const char *names[] = {"watch/events.jsonl", "watch/markers-a.jsonl", "watch/markers-b.jsonl",
+                           "watch/archive.jsonl", NULL};
+    for (int i = 0; names[i]; i++) {
+        size_t n = 0;
+        char *data = ptm_read(names[i], 16777216, &n);
+        if (data) {
+            entry(names[i], data, n);
+            free(data);
+        } else
+            gap(0, -1, 0, -1, "watch-unavailable");
+    }
+}
 static int mask(char *data, size_t n) {
     if (private_data)
         return 1;
@@ -153,7 +226,7 @@ static int mask(char *data, size_t n) {
         if ((unsigned char)data[i] >= 127 ||
             ((unsigned char)data[i] < 32 && data[i] != '\n' && data[i] != '\r' && data[i] != '\t'))
             return 0;
-    if (!simulated) {
+    if (!simulated || metal_plan) {
         memset(data, '*', n);
         return 1;
     }
@@ -227,7 +300,9 @@ static void streams(int id, int complete, int text) {
     }
     snprintf(dst, sizeof dst, "streams/%d/index.csv", id);
     add(dst, &map);
-    if (complete && (private_data || simulated)) {
+    if (complete && metal_plan && ptm_int("select phase='committed' from chosen where id=%d", id))
+        metal_evidence(id);
+    if (!metal_plan && complete && (private_data || simulated)) {
         const char *names[] = {"receipt",   "program.log",  "cleanup.log",  "replay.txt",
                                "tests.xml", "health-a.csv", "health-b.csv", "archive.csv",
                                "cache.txt", "pack.txt",     "frames.csv",   NULL};
@@ -284,13 +359,7 @@ static void project_at_cutoff(void) {
             "kind='waitpid'),'$.raw') where phase='reaped';"
             "update chosen set cause=null where phase in ('intent','claimed','live','reaped');",
             until_ns);
-    // Qualification belongs to the complete pair, never a lone first arm.
-    ptm_sql("update chosen set eligible=0 where point in (select s.id from steps s where "
-            "s.unit!='point' and "
-            "not exists(select 1 from steps partner join attempts a on a.point=partner.id "
-            "join prefix p on p.attempt=a.id and p.kind='commit' where partner.unit=s.unit and "
-            "partner.id!=s.id "
-            "and a.result='已完成' and a.ordinal=chosen.ordinal))");
+    ptm_pair_project(until_ns);
 }
 
 int ptm_export(const char *dest, const char *scope, const char *mode) {
@@ -326,10 +395,11 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
     ptm_sql("create temp table selected as select * from events where wall_ns between %lld and %lld "
             "and (%d=0 or attempt=%d)",
             from_ns, until_ns, only, only);
-    if (!SAME(scope, "all")) {
+    if (!SAME(scope, "all"))
         cutoff = ptm_int("select max(seq) from selected");
-        project_at_cutoff();
-    }
+    project_at_cutoff();
+    if (metal_plan)
+        CHECK(ptm_score_project(db) == 0);
     if (!private_data) {
         ptm_sql("create temp table sessions as select boot,row_number() over(order by min(seq)) n from "
                 "events group by boot;"
@@ -362,7 +432,7 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
             begin(&report);
             fprintf(report.fp,
                     "# 梅花试验监测器 · 本地事实报告\n\n试验 %s，事件截止 "
-                    "%lld。模拟资格与真实成绩分开，正式计分未运行。\n\n|尝试|点位|前驱|PID|结果|依据|"
+                    "%lld。模拟与真实资格分列。\n\n|尝试|点位|前驱|PID|结果|依据|"
                     "\n|---|---|---|---|---|---|\n",
                     ptm_text("select run from control"), cutoff);
             table("attempts.csv",
@@ -394,6 +464,16 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
                                        "instr(body,'/Volumes/') from plan"))) {
                 const char *p = ptm_text("select body from plan");
                 entry("plan.json", p, strlen(p));
+            } else if (metal_plan) {
+                const char *summary =
+                    ptm_text("select "
+                             "json_object('version',1,'adapter',body->>'adapter','profile',json(body->'"
+                             "profile'),'steps',(select "
+                             "json_group_array(json_object('id',id,'mode',spec->>'mode','side',spec->>'"
+                             "side','stage',spec->>'stage','unit',unit,'timeout_ms',spec->>'timeout_ms'"
+                             ")) from steps order by ord)) from plan");
+                entry("plan.json", summary, strlen(summary));
+                gap(0, -1, 0, -1, "bindings-private");
             } else
                 gap(0, -1, 0, -1, "plan-private");
             samples();
@@ -419,6 +499,45 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
         sqlite3_finalize(stmt);
     }
     if (!text && !csv) {
+        table("pairs.csv", "select * from projected_pairs order by rowid", 0);
+        if (!legacy) {
+            table("signatures.csv",
+                  "select f.* from failure_signatures f join chosen a on a.id=f.attempt where "
+                  "a.phase='committed' order by f.attempt",
+                  0);
+            table("routing.csv",
+                  "select key point,value reason from json_each((select detail from prefix where "
+                  "kind='routing' order by wall_ns desc,rowid desc limit 1))",
+                  0);
+            table(
+                "roles.csv",
+                "select wall_ns,kind,detail from selected where kind in "
+                "('role-start','role-exit','role-backoff','role-pending','role-approval') order by seq",
+                0);
+            fprintf(report.fp,
+                    "\n已闭合合格对 %lld。单臂取证见 arm_ok，完整同代资格见 "
+                    "eligible，未启动的伙伴不占物理尝试。\n",
+                    ptm_int("select count(*)/2 from chosen where eligible=1 and pair_id is not null"));
+            const char *blocked = ptm_text("select detail from prefix where kind='routing' order by "
+                                           "wall_ns desc,rowid desc limit 1");
+            if (*blocked && !SAME(blocked, "{}"))
+                fprintf(report.fp, "\n尚未满足的条件见 routing.csv。\n\n%s\n", blocked);
+        } else
+            fprintf(report.fp, "\n旧版账本没有持久整对代次，配对资格未知。\n");
+        if (metal_plan) {
+            char *json = NULL;
+            if (!ptm_score_report(db, &json) && json) {
+                entry("score.json", json, strlen(json));
+                fprintf(report.fp,
+                        "\n%s。详见 score.json 的原始对、首试、最终、替代、共同集合和顺序效应。\n",
+                        simulated ? "以下仅有演练数据，真实成绩为零"
+                                  : "以已核验的整对为准，缺对不补齐");
+            } else
+                gap(0, -1, 0, -1, "score-unavailable");
+            free(json);
+            if (SAME(scope, "all") && !access("finish", F_OK))
+                watch_evidence();
+        }
         int count = ptm_int("select count(*) from selected where kind='gap'");
         if (count) {
             sqlite3_stmt *loss = NULL;
@@ -451,14 +570,27 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
                      "json_object('version',1,'run_id',run,'build',build,'plan_sha256',hash,'os_build',"
                      "%Q,'arch','arm64','scope',%Q,'from_ns',%lld,'until_ns',%lld,'cutoff',%lld,'"
                      "private',%d,'gaps',%d,'clock','unix_ns + "
-                     "monotonic_raw','engine_scores',0,'display','samples.csv','crash_index','not "
+                     "monotonic_raw','engine_scores',case when (select body->>'adapter' from "
+                     "plan)='godot_metal_ac_v1' then (select count(*)/2 from chosen where eligible=1 "
+                     "and pair_id is not null) else 0 end,'adapter',(select body->>'adapter' from "
+                     "plan),'pair_schema',%d,'display','samples.csv','crash_index','not "
                      "collected') from control",
-                     os, scope, from_ns, until_ns, cutoff, private_data, missing);
+                     os, scope, from_ns, until_ns, cutoff, private_data, missing, legacy ? 1 : 2);
         entry("manifest.json", manifest, strlen(manifest));
         seal();
     } else {
         finish(&gaps);
         free(gaps.data);
+    }
+    if (metal_plan) {
+        // Detect replacement while preparing a report. The exclusive rename
+        // is never reached for a mixed snapshot.
+        int arms = ptm_int("select sum(arm_ok) from chosen");
+        if (ptm_score_project(db) || arms != ptm_int("select sum(arm_ok) from chosen")) {
+            fclose(out);
+            unlink(temp);
+            ptm_die("导出时原始帧发生变化，请核对原件");
+        }
     }
     ptm_sql("commit");
     CHECK(!ferror(out) && !fflush(out) && !fsync(fd) && !fclose(out));

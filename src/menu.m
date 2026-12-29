@@ -384,7 +384,7 @@ static NSDatePicker *timestamp_picker(NSView *host, CGFloat x, CGFloat y, NSInte
     end = button(root, 110, 552, 111, @"结束此项…", @selector(decide:));
     stop = button(root, 224, 552, 121, @"整场停线…", @selector(decide:));
     services = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(377, 552, 113, 30) pullsDown:YES];
-    [services addItemsWithTitles:@[@"后台", @"重新连接", @"关闭后台…", @"打开试验目录…"]];
+    [services addItemsWithTitles:@[@"后台", @"重新连接", @"关闭后台…", @"打开试验目录…",@"重试待决组件…"]];
     services.target = self;
     services.action = @selector(service:);
     [root addSubview:services];
@@ -593,6 +593,18 @@ static NSDatePicker *timestamp_picker(NSView *host, CGFloat x, CGFloat y, NSInte
         focus.stringValue = [snapshot[@"current"] length] ?
             [NSString stringWithFormat:@"当前点位    %@", snapshot[@"current"]] : @"当前没有在途点位";
     } else focus.stringValue = candidate ? @"计划已校验，尚未启动" : @"载入后可查看启动条件和步骤顺序";
+    NSDictionary *roleInfo=object([NSData dataWithContentsOfFile:path(run,@"roles.json")]);
+    NSArray *roles=roleInfo[@"pending"];
+    if(roles.count) {
+        NSDictionary *r=roles.firstObject;
+        focus.stringValue=[NSString stringWithFormat:@"组件 %@ 已退出 %@ 次，等待决定",r[@"role"],r[@"failures"]];
+    } else if(!pending && [snapshot[@"state"] isEqual:@"受阻"]){
+        for(NSDictionary *d in snapshot[@"steps"])if([d[@"block"] length]){
+          focus.stringValue=[NSString stringWithFormat:@"受阻 %@ 项 · %@ · %@",snapshot[@"blocked"],d[@"id"],d[@"block"]]; break;
+        }
+    } else if(!pending&&[snapshot[@"watch"] length]&&![snapshot[@"current"] length]){
+        focus.stringValue=[NSString stringWithFormat:@"%@ · %@",status,snapshot[@"watch"]];
+    }
     focus.toolTip = focus.stringValue;
     evidence.title = waiting ? @"查看三次证据" : @"查看进程记录";
     evidence.enabled = tried.count > 0;
@@ -600,6 +612,15 @@ static NSDatePicker *timestamp_picker(NSView *host, CGFloat x, CGFloat y, NSInte
     pause.title = [@[@"已暂停", @"保护中"] containsObject:status] ? @"继续" : @"暂停";
     pause.enabled = stop.enabled = active && !command_busy;
     if (changed || !sender) {
+        if(snapshot && !candidate && [snapshot[@"blocked"] integerValue]>0){
+            NSMutableString *pendingSteps=[NSMutableString stringWithString:@"尚未满足的条件\n"];
+            for(NSDictionary *d in snapshot[@"steps"]){
+                if([d[@"block"] length])[pendingSteps appendFormat:@"%@    %@\n",d[@"id"],d[@"block"]];
+            }
+            NSDictionary *plan=object([NSData dataWithContentsOfFile:path(run,@"plan.json")]);
+            [pendingSteps appendFormat:@"\n%@",[self describe:plan frozen:YES]];
+            show_text(preview,pendingSteps);
+        }
         NSInteger tag = processes.selectedTag;
         [processes removeAllItems];
         for (NSDictionary *a in [snapshot[@"attempts"] reverseObjectEnumerator]) {
@@ -750,7 +771,9 @@ static NSDatePicker *timestamp_picker(NSView *host, CGFloat x, CGFloat y, NSInte
         self->candidate_bytes = bytes;
         self->plan_title.stringValue = file.lastPathComponent;
         show_text(self->preview, [self describe:plan frozen:NO]);
-        self->start.enabled = YES;
+        BOOL live=[plan[@"adapter"] isEqual:@"godot_metal_ac_v1"];
+        self->start.enabled = !live;
+        if(live)show_text(self->preview,[NSString stringWithFormat:@"%@\n\n%@",text,[self describe:plan frozen:NO]]);
         [self refresh:nil];
         [self notify:text error:NO];
     });
@@ -865,6 +888,8 @@ static NSDatePicker *timestamp_picker(NSView *host, CGFloat x, CGFloat y, NSInte
                      b == retry ? @"仅批准一次尝试。再次同类失败时仍需决定。" :
                      b == revise ? @"结束当前点位，再选择修订后的计划。新试验需要另行启动。" :
                      @"确认主机与必要保护已恢复后再继续派发。";
+    if ((b==end||b==revise)&&d[@"unit"]&&![d[@"unit"] isEqual:@"point"])
+        info=@"该项属于配对试验，决定将同时结束本对两侧，并保留缺对记录。";
     NSString *binding = d ? [NSString stringWithFormat:@"点位 %@ · 请求 v%@", point, version] : @"整场";
     [self confirm:[verb stringByAppendingString:@"？"]
              info:[NSString stringWithFormat:@"%@\n%@\n%@\n%@", snapshot[@"name"], snapshot[@"run_id"], binding, info]
@@ -874,6 +899,15 @@ static NSDatePicker *timestamp_picker(NSView *host, CGFloat x, CGFloat y, NSInte
 - (void)service:(id)sender {
     if (isolated) return;
     NSInteger selection = services.indexOfSelectedItem;
+    if (selection == 4) {
+        NSDictionary *roleInfo=object([NSData dataWithContentsOfFile:path(run,@"roles.json")]);
+        NSDictionary *r=[roleInfo[@"pending"] firstObject];
+        if(!r||![roleInfo[@"run"] isEqual:snapshot[@"run_id"]]){[self notify:@"当前没有待决组件" error:NO];return;}
+        NSArray *request=@[@"command",run,@"retry-role",r[@"role"],[r[@"version"] stringValue],roleInfo[@"run"]];
+        [self confirm:@"仅再启动一次此组件？" info:[NSString stringWithFormat:@"%@ 已退出 %@ 次，下一次失败将再次待决。",r[@"role"],r[@"failures"]] choice:@"再试一次" action:^{
+            call_ptm(request,^(BOOL ok,NSString *text){[self notify:ok?@"组件请求已登记":text error:!ok];});
+        }];return;
+    }
     if (selection == 3) {
         NSOpenPanel *dialog = [NSOpenPanel openPanel];
         dialog.canChooseFiles = NO;
@@ -1210,6 +1244,12 @@ static NSDatePicker *timestamp_picker(NSView *host, CGFloat x, CGFloat y, NSInte
             [self test_fail:@"面板不可见或标记写入失败"]; return;
         }
         panel_started = YES;
+        if(args.count==4 && [args[3] isEqual:@"--capture-status"]){
+            test_out=test_run;
+            [self refresh:nil];
+            if(![self capture:@"status.png"]){[self test_fail:@"未能保存夹具状态画面"];return;}
+            [NSTimer scheduledTimerWithTimeInterval:.3 target:self selector:@selector(quit:) userInfo:nil repeats:NO];
+        }
         if (args.count > 4 && [args[3] isEqual:@"--seconds"] && args[4].doubleValue > 0)
             [NSTimer scheduledTimerWithTimeInterval:args[4].doubleValue target:self selector:@selector(quit:) userInfo:nil repeats:NO];
     } else if (run) [self hide];

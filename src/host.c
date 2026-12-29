@@ -1,4 +1,7 @@
+#include "metal.h"
 #include "ptm.h"
+#include "watch.h"
+#include <CommonCrypto/CommonDigest.h>
 #include <libproc.h>
 #include <spawn.h>
 // During error unwinding only: unreaped direct child + kernel-confirmed
@@ -27,14 +30,40 @@ static void start_attempt(int id) {
                    ptm_text("select sha from steps where id=%Q", point), path) ||
         mkdir(dir, 0700))
         goto failed;
-    char *args[51] = {path}, *env[16] = {"PATH=/usr/bin:/bin", "LC_ALL=C"};
+    char why[4096] = {0};
+    if (metal_plan) {
+        if (!ptm_live_valid() || !ptm_budget_available(point) ||
+            ptm_metal_prepare(home, id, simulated, why, sizeof why)) {
+            ptm_event(id, "prepare-failed", simulated ? why : "input or budget unavailable");
+            goto failed;
+        }
+        if (!simulated) {
+            char actual[PATH_MAX];
+            if (ptm_metal_path(home, id, path, actual) || !ptm_hash(actual, digest) ||
+                !ptm_int("select sha=%Q from steps where id=%Q", digest, point))
+                goto failed;
+            strlcpy(path, actual, sizeof path);
+        }
+    }
+    char *args[51] = {path}, *env[32] = {"PATH=/usr/bin:/bin", "LC_ALL=C"};
     int count = ptm_int("select json_array_length(spec,'$.args') from steps where id=%Q", point);
     CHECK(count >= 0 && count <= 48);
+    CC_SHA256_CTX argv_ctx;
+    CC_SHA256_Init(&argv_ctx);
     for (int i = 0; i < count; i++) {
-        args[i + 1] =
-            strdup(ptm_text("select json_extract(spec,'$.args[%d]') from steps where id=%Q", i, point));
+        const char *arg =
+            ptm_text("select json_extract(spec,'$.args[%d]') from steps where id=%Q", i, point);
+        if (metal_plan)
+            arg = ptm_text("select replace(%Q,'{attempt}',%Q)", arg, dir);
+        args[i + 1] = strdup(arg);
         CHECK(args[i + 1]);
+        CC_SHA256_Update(&argv_ctx, arg, (CC_LONG)strlen(arg) + 1);
     }
+    unsigned char raw_hash[32];
+    char arg_hash[65];
+    CC_SHA256_Final(raw_hash, &argv_ctx);
+    for (int i = 0; i < 32; i++)
+        snprintf(arg_hash + 2 * i, 3, "%02x", raw_hash[i]);
     env[2] = sqlite3_mprintf("PTM_ID=%d", id);
     env[3] = sqlite3_mprintf("PTM_POINT=%s", point);
     env[4] = sqlite3_mprintf("PTM_RUN=%s", ptm_text("select run from control"));
@@ -47,6 +76,26 @@ static void start_attempt(int id) {
         env[k++] = sqlite3_mprintf("PTM_REPLAY=%s/plan.json", home);
     if (simulated && getenv("PTM_LOAD_FILE"))
         env[k++] = sqlite3_mprintf("PTM_LOAD_FILE=%s", getenv("PTM_LOAD_FILE"));
+    if (metal_plan) {
+        const char *keys[] = {"HOME",           "CFFIXED_USER_HOME", "TMPDIR",
+                              "XDG_CACHE_HOME", "XDG_CONFIG_HOME",   "XDG_DATA_HOME",
+                              "XDG_STATE_HOME", "XDG_RUNTIME_DIR"};
+        const char *folders[] = {"home", "home", "tmp", "cache", "config", "data", "state", "runtime"};
+        for (int i = 0; i < 8; i++)
+            env[k++] = sqlite3_mprintf("%s=%s/%s", keys[i], dir, folders[i]);
+        env[k++] = sqlite3_mprintf("PTM_ROOT=%s", home);
+        if (simulated) {
+            env[k++] = sqlite3_mprintf("PTM_METAL_FIXTURE=1");
+            char fault[96];
+            if (ptm_test_hook("PTM_METAL_FAULT", id, fault, sizeof fault))
+                env[k++] = sqlite3_mprintf("PTM_METAL_FAULT=%s", fault);
+        }
+    }
+    char fault[96];
+    if (ptm_test_hook("PTM_FAULT", id, fault, sizeof fault))
+        env[k++] = sqlite3_mprintf("PTM_INJECT=%s", fault);
+    for (int i = 0; i < k; i++)
+        CHECK(env[i]);
     posix_spawn_file_actions_t act;
     posix_spawnattr_t attr;
     CHECK(!posix_spawn_file_actions_init(&act) && !posix_spawnattr_init(&attr));
@@ -62,7 +111,9 @@ static void start_attempt(int id) {
         CHECK(!posix_spawn_file_actions_adddup2(&act, pair[1], i + 1));
     }
     pid_t pid;
-    error = posix_spawn(&pid, path, &act, &attr, args, env);
+    int held = metal_plan && (!ptm_live_valid() || !ptm_budget_available(point) ||
+                              ptm_watch_ready(home, simulated, why, sizeof why));
+    error = held ? EAGAIN : posix_spawn(&pid, path, &act, &attr, args, env);
     for (int i = 0; i < 2; i++)
         close(write_ends[i]);
     for (int i = 0; i < count; i++)
@@ -74,17 +125,30 @@ static void start_attempt(int id) {
     if (error) {
         close(streams[0]);
         close(streams[1]);
+        if (held) {
+            ptm_sql("begin immediate;update attempts set "
+                    "phase='returned',cause='protection',end_ns=%lld where id=%d",
+                    ptm_wall(), id);
+            ptm_event(id, "gap", "guard unavailable before launch");
+            ptm_sql("commit");
+            return;
+        }
         goto failed;
     }
     suspended = pid;
     i64 birth = ptm_birth(pid);
-    ptm_sql("begin immediate;update attempts set phase='live',pid=%d,birth=%lld,parent=%d where id=%d",
-            pid, birth, getpid(), id);
-    ptm_event(
-        id, "launch",
-        ptm_text(
-            "select json_object('pid',%d,'birth_us',%lld,'parent',%d,'sha',sha) from steps where id=%Q",
-            pid, birth, getpid(), point));
+    char loaded[PROC_PIDPATHINFO_MAXSIZE], loaded_hash[65] = {0};
+    int identity = proc_pidpath(pid, loaded, sizeof loaded) > 0 && SAME(path, loaded) &&
+                   ptm_hash(loaded, loaded_hash) &&
+                   ptm_int("select sha=%Q from steps where id=%Q", loaded_hash, point);
+    ptm_sql("begin immediate;update attempts set phase='live',pid=%d,birth=%lld,parent=%d,image_sha=%Q "
+            "where id=%d",
+            pid, birth, getpid(), loaded_hash, id);
+    ptm_event(id, "launch",
+              ptm_text("select "
+                       "json_object('pid',%d,'birth_us',%lld,'parent',%d,'sha',%Q,'argv_sha256',%Q,'"
+                       "confirmed',%d) from steps where id=%Q",
+                       pid, birth, getpid(), loaded_hash, arg_hash, identity, point));
     ptm_sql("commit");
     // This direct child is suspended and has not been reaped. A PID alone
     // is never accepted as authority to signal an adopted process.
@@ -98,17 +162,26 @@ static void start_attempt(int id) {
         cause = "protection";
     else if (!SAME(mode, "running"))
         cause = "paused";
+    if (!identity)
+        cause = "image.mismatch";
+    if (!ptm_live_valid() || (metal_plan && ptm_watch_ready(home, simulated, why, sizeof why)))
+        cause = "protection";
     CHECK(ptm_owns(pid, birth, session) && !kill(pid, *cause ? SIGKILL : SIGCONT));
     suspended = 0;
     if (*cause)
         ptm_event(id, "signal.9", cause);
     ptm_sql("commit");
     int complete = ptm_drain(id, pid, birth, streams, timeout, stall, &raw, &cause);
-    if (!complete && !*cause)
-        cause = "stream.gap";
-    ptm_sql(
-        "begin immediate;update attempts set phase='returned',raw=%d,cause=%Q,end_ns=%lld where id=%d",
-        raw, cause, ptm_wall(), id);
+    char gap_fault[96];
+    if (ptm_test_hook("PTM_FAULT", id, gap_fault, sizeof gap_fault) && SAME(gap_fault, "gap")) {
+        complete = 0;
+        ptm_event(id, "gap", "fixture lost tail");
+    }
+    ptm_sql("begin immediate;update attempts set "
+            "phase='returned',raw=%d,cause=%Q,end_ns=%lld,stream_ok=%d,exit_signal=nullif(%d,0),exit_"
+            "code=nullif(%d,-1),signal_origin=nullif(%Q,'') where id=%d",
+            raw, cause, ptm_wall(), complete, WIFSIGNALED(raw) ? WTERMSIG(raw) : 0,
+            WIFEXITED(raw) ? WEXITSTATUS(raw) : -1, cause, id);
     ptm_event(id, "tail", complete ? "complete" : "gap");
     ptm_sql("commit");
     return;

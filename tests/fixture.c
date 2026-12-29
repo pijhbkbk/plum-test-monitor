@@ -1,6 +1,7 @@
 #include "adapter.h"
 #include "ptm.h"
 int ptm_load(void);
+int ptm_metal_fixture(int argc, char **argv);
 static void emit(int fd, const void *p, size_t n) {
     while (n) {
         ssize_t w = write(fd, p, n);
@@ -12,6 +13,14 @@ static void emit(int fd, const void *p, size_t n) {
     }
 }
 int main(int argc, char **argv) {
+    const char *fault = getenv("PTM_INJECT");
+    if (fault && (SAME(fault, "X") || SAME(fault, "gap"))) {
+        dprintf(2, "injected interrupted checkpoint\n");
+        raise(SIGKILL);
+        return 73;
+    }
+    if (getenv("PTM_METAL_FIXTURE"))
+        return ptm_metal_fixture(argc, argv);
     const char *mode = argc > 1 ? argv[1] : "ok";
     if (SAME(mode, "load")) {
         int rc = ptm_load();
@@ -22,6 +31,13 @@ int main(int argc, char **argv) {
     if (!run || !point || !id || !getenv("PTM_ORDINAL"))
         return 64;
     int n = atoi(getenv("PTM_ORDINAL"));
+    if (SAME(mode, "symptoms") && n < 5) {
+        ptm_save("checkpoint", n == 2 ? "CHECK_B" : "CHECK_A");
+        for (int i = 0; i < 10; i++)
+            dprintf(i % 2 + 1, "event-%d\n", i);
+        raise(SIGKILL);
+        return 71;
+    }
     if (SAME(mode, "flood") || SAME(mode, "delayed")) {
         unsigned char block[8192];
         for (int i = 0; i < 8192; i++)
@@ -73,7 +89,11 @@ int main(int argc, char **argv) {
             return 71;
         }
     }
-    if (getenv("PTM_REPLAY")) {
+    if (fault && SAME(fault, "fail"))
+        mode = "negative";
+    if (fault && SAME(fault, "delay"))
+        usleep(1200000);
+    if (getenv("PTM_REPLAY") && !SAME(mode, "negative")) {
         char here[PATH_MAX];
         CHECK(getcwd(here, sizeof here));
         if (ptm_adapter_emit(getenv("PTM_REPLAY"), point, here))

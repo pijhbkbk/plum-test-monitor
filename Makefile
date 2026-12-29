@@ -14,7 +14,10 @@ FLAGS += -O2
 endif
 export TMPDIR := $(OUT)/tmp
 export CLANG_MODULE_CACHE_PATH := $(OUT)/modules
-CORE := src/vault.c src/common.c src/plan.c src/main.c src/host.c src/executor.c src/streams.c src/adapter.c
+XML := -I$(shell xcrun --sdk macosx --show-sdk-path)/usr/include/libxml2
+METAL_LIBS := -lxml2 -framework CoreFoundation -framework Security -framework CoreGraphics -framework ImageIO
+WATCH := src/watch_worker.c src/watch_bridge.m src/watch.c src/adapter.c -framework AppKit -framework CoreGraphics -framework CoreFoundation -framework IOKit -lsqlite3
+CORE := src/metal.c src/score.c src/pairs.c src/watch.c src/vault.c src/common.c src/plan.c src/main.c src/host.c src/executor.c src/streams.c src/adapter.c
 EXPORT := src/export.c
 METRICS := src/metrics.c src/metrics_bridge.m -framework AppKit -framework CoreGraphics -framework IOKit -framework CoreFoundation
 .PHONY: debug release helpers package verify test test-integration test-replay
@@ -24,9 +27,10 @@ debug:
 	@$(MAKE) MODE=Debug package
 helpers:
 	@mkdir -p "$(BIN)" "$(TMPDIR)" "$(APP)/Contents/Resources/plans"
-	$(CC) $(FLAGS) $(CORE) $(EXPORT) -lsqlite3 -lz -o "$(BIN)/ptm"
-	$(CC) $(FLAGS) tests/fixture.c tests/metrics_load.c src/common.c src/adapter.c -lsqlite3 -o "$(BIN)/ptm-fixture"
+	$(CC) $(FLAGS) $(XML) $(CORE) $(EXPORT) $(METAL_LIBS) -lsqlite3 -lz -o "$(BIN)/ptm"
+	$(CC) $(FLAGS) $(XML) tests/fixture.c tests/metal_fixture.c tests/score_fixture.c src/score.c tests/metrics_load.c src/common.c src/adapter.c $(METAL_LIBS) -lz -lsqlite3 -o "$(BIN)/ptm-fixture"
 	$(CC) $(FLAGS) -fobjc-arc $(METRICS) -o "$(BIN)/ptm-sampler"
+	$(CC) $(FLAGS) -fobjc-arc $(WATCH) -o "$(BIN)/ptm-watch"
 package: helpers
 	$(CC) $(FLAGS) -fobjc-arc src/menu.m -framework AppKit -framework QuartzCore -o "$(BIN)/PlumTestMonitor"
 	cp plans/*.json "$(APP)/Contents/Resources/plans/"
@@ -48,7 +52,14 @@ test:
 	"$(B)/metrics-test" > "$(RESULT)/metrics.log"
 	$(CC) $(FLAGS) src/vault.c tests/vault_test.c -lsqlite3 -o "$(B)/vault-test"
 	"$(B)/vault-test" "$(RESULT)" > "$(RESULT)/vault.log"
-	@for f in core metrics protocol vault; do tail -1 "$(RESULT)/$$f.log"; done
+	$(CC) $(FLAGS) src/score.c tests/score_fixture.c tests/score_test.c -lsqlite3 -o "$(B)/score-test"
+	"$(B)/score-test" "$(RESULT)/score" > "$(RESULT)/score.log"
+	$(CC) $(FLAGS) -fobjc-arc -DPTM_WATCH_TEST tests/watch_test.c $(WATCH) -o "$(B)/watch-test"
+	"$(B)/watch-test" "$(RESULT)" > "$(RESULT)/watch.log"
+	python3 -IB tools/score_audit.py --unit "$(RESULT)/score" > "$(RESULT)/score-audit.json"
+	$(CC) $(FLAGS) $(XML) tests/metal_test.c tests/metal_fixture.c tests/score_fixture.c src/common.c src/adapter.c src/watch.c src/score.c $(METAL_LIBS) -lz -lsqlite3 -o "$(B)/metal-test"
+	"$(B)/metal-test" "$(CURDIR)/plans" "$(RESULT)/metal-unit" > "$(RESULT)/metal.log"
+	@for f in core metrics protocol vault score watch metal; do tail -1 "$(RESULT)/$$f.log"; done
 test-integration:
 	python3 -IB tests/integration.py "$(APP)" "$(RESULT)/native"
 test-replay:
@@ -61,9 +72,18 @@ test-load:
 .PHONY: regression test-load diagnostics
 regression:
 	@$(MAKE) MODE=Debug package verify test
-	@$(MAKE) MODE=Release package verify test test-integration test-replay test-load
+	@$(MAKE) MODE=Release package verify test test-integration test-replay test-m3 test-load
 	python3 -IB tools/verify_run.py "$(OUT)/checks-Release" > "$(OUT)/recomputed.json"
 diagnostics:
 	@set -e; for tool in address undefined thread; do \
 	    $(MAKE) OUT="$(OUT)/$$tool" MODE=Debug EXTRA="-fsanitize=$$tool -fno-omit-frame-pointer -fno-sanitize-recover=all" helpers test; \
 	done
+
+
+.PHONY: test-m3 test-pairs
+test-pairs:
+	python3 -IB tests/pair_sweep.py "$(BIN)/ptm" "$(RESULT)/sweep"
+	python3 -IB tools/pair_audit.py "$(RESULT)/sweep" > "$(RESULT)/paired.json"
+test-m3: test-pairs
+	python3 -IB tests/m3.py "$(APP)" "$(RESULT)/m3"
+	python3 -IB tools/m3_audit.py "$(RESULT)" > "$(RESULT)/m3-recomputed.json"

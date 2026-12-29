@@ -268,7 +268,10 @@ def audit(root):
             require(raw == 0 and int(a["eligible"]) == 1, "failed preflight")
             continue
         unit, side = point.rsplit("-", 1)
-        group = groups.setdefault((unit, len(previous)), {})
+        generation = int(a["pair_attempt"])
+        require(a["pair_id"] == unit and generation>0 and int(a["arm_ok"])==int(raw==0),
+                f"pair identity {n}")
+        group = groups.setdefault((unit, generation), {})
         require(side not in group, "side reused")
         group[side] = dict(id=n, raw=raw, elapsed_ns=reaped-started, frames=frames)
     require(crashes == ([12] if plan["scenario"] == "recover" else []), "missing crash")
@@ -286,6 +289,13 @@ def audit(root):
             final[unit] = group
             if ordinal == 1:
                 initial[unit] = group
+    by_generation = rows(root/"pairs.csv")
+    require(len(by_generation)==len(groups), "group count")
+    for item in by_generation:
+        key = (item["pair_id"], int(item["pair_attempt"]))
+        require(key in groups and item["run"]==run and
+                {int(item["first_id"]), int(item["second_id"])} ==
+                {arm["id"] for arm in groups[key].values()}, "pair binding")
     common = sorted(initial.keys() & final.keys())
     summaries = dict(first=summarize(initial), final=summarize(final),
                      common_first=summarize({k: initial[k] for k in common}),

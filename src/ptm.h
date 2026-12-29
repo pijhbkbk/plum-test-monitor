@@ -24,6 +24,11 @@ typedef long long i64;
 extern sqlite3 *db;
 extern char home[PATH_MAX], bin[PATH_MAX], session[128];
 extern int simulated;
+extern int metal_plan;
+extern int legacy;
+int ptm_live_valid(void);
+int ptm_budget_available(const char *point);
+int ptm_test_hook(const char *role, int id, char *out, size_t cap);
 #define SAME(a, b) (strcmp((a), (b)) == 0)
 #define CHECK(x)                                                                                       \
     do {                                                                                               \

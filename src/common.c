@@ -8,6 +8,44 @@
 sqlite3 *db;
 char home[PATH_MAX], bin[PATH_MAX], session[128];
 int simulated;
+int metal_plan;
+int legacy;
+// Never infer authorization from a capability file or synthetic receipt.
+int ptm_live_valid(void) {
+    if (!metal_plan || simulated)
+        return 1;
+    int pid = ptm_int("select supervisor from live_gate");
+    return ptm_owns(pid, ptm_int("select birth from live_gate"), session) &&
+           ptm_int("select l.run=c.run and l.plan_hash=c.hash and l.boot=%Q and l.until_s>%lld and "
+                   "l.supervisor=%d from live_gate l,control c",
+                   session, ptm_wall() / 1000000000, getppid());
+}
+int ptm_test_hook(const char *role, int id, char *out, size_t cap) {
+    if (!simulated)
+        return 0;
+    const char *v = ptm_text("select value from run_facts where key=%Q", role);
+    if (!*v)
+        return 0;
+    const char *start = strchr(v, ':');
+    if (!start || atoi(v) != id)
+        return 0;
+    return strlcpy(out, start + 1, cap) < cap;
+}
+int ptm_budget_available(const char *point) {
+    if (!metal_plan || simulated)
+        return 1;
+    if (!ptm_live_valid())
+        return 0;
+    i64 left = ptm_int("select until_s from live_gate") * 1000000000LL - ptm_wall();
+    i64 reserved = ptm_int("select "
+                           "(coalesce(json_extract(body,'$.budget.tail_s'),30)+coalesce(json_extract("
+                           "body,'$.budget.recovery_s'),60))*1000 from plan");
+    i64 required = ptm_int(
+        "select sum(v.spec->>'timeout_ms') from steps s join steps v on v.ord>=s.ord and (v.id=s.id or "
+        "(s.unit!='point' and v.unit=s.unit) or (s.ord between 2 and 4 and v.ord<=4)) where s.id=%Q",
+        point);
+    return required > 0 && left >= (required + reserved) * 1000000LL;
+}
 _Noreturn void ptm_die(const char *msg) {
     fprintf(stderr, "操作未完成 · %s\n", msg);
     exit(2);
