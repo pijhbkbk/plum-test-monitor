@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "name": "固定隔离负载",
+  "adapter": "fixture",
+  "steps": [
+    {
+      "id": "bench",
+      "args": [
+        "load"
+      ],
+      "image": "fixture",
+      "cwd": "attempt",
+      "depends": [],
+      "timeout_ms": 15000,
+      "resource": "serial",
+      "input": "sample-v1",
+      "unit": "point",
+      "success": "receipt"
+    }
+  ]
+}

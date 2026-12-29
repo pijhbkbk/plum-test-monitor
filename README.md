@@ -1,18 +1,47 @@
-# Plum Test Monitor
+# Plum Test Monitor · 梅花试验监测器
 
-**梅花试验监测器** · Native macOS app for reproducible test runs on Apple Silicon.
+用于 Apple Silicon 的原生 macOS 菜单栏应用。载入本地 JSON 计划，预览后启动。即使关闭菜单界面，独立的进程托管者仍能接收两路输出并回收目标。每次尝试都有自己的目录、启动记录和等待结果。第三次同点同类中断会生成待决请求，其他就绪项目继续。
 
-Plum Test Monitor is being built to run local test plans, recover interrupted work and preserve the evidence from every attempt. A report should let another engineer trace a failure to the process, the time window and the next experiment.
+## M3 修订
 
-## 目标
+新增 [Metal 真实协议和隔离演练](docs/metal.md)、[双路看护](docs/watch.md) 和 [逐帧计分与复算](docs/score.md)。完整验证走隔离程序。真实模板只供预览和以后获准后的本机绑定，所有默认入口都不会启动引擎。
 
-- **连续试验**　中断后恢复受影响的步骤。独立项目继续执行，反复失败的点位交给人决定。
-- **逐进程日志**　追踪启动、输出、退出、控制动作和后继尝试。保留异常前后的软硬件状态。
-- **可复核报告**　分别列出首次结果、恢复成本、有效样本与未知事项，给出可验证的工程建议。
+配对代次与点内重试独立。整场、时间窗口、最近五分钟和单次导出共享截止投影。受阻、缺失、负面功能、未核实回收与已完成分别显示。旧版账本仅作只读导出，恢复时保留旧应用及原运行目录。
 
-## 研发状态
+## 从源码运行
 
-项目处于初始开发阶段。目标为 C11 核心和轻量 AppKit 菜单栏界面。首批回归采用隔离测试程序与受控事件回放。真实引擎性能验收另行安排。
+使用 macOS 26 或更新版本、Apple Clang 和 macOS SDK。v1.0 的开发验证平台为 ARM64、macOS 27.3.1、Apple Clang 21 和 SDK 27.3。构建、签名和应用运行仅使用系统组件。离线自动化和复算使用 Python 3.10 或更新版本的标准库。源码树外放置每批独立输出。
+
+```sh
+umask 077
+out="$(mktemp -d "$PWD/../ptm.XXXXXXXX")"
+make OUT="$out" release verify
+open "$out/Release/Plum Test Monitor.app"
+```
+
+点菜单栏波形图标，选择 **试验计划 → 载入示例 → 启动新试验**。等到“完成 2 / 3，待决 1”，打开 **查看三次证据**，再从 **导出** 保存整场 ZIP。详见[菜单操作](docs/menu.md)和[安装、卸载及恢复](docs/operations.md)。
+
+## 复验
+
+在新克隆中执行以下命令。回归会显示自有菜单面板，运行短时原生夹具和故障注入，保留真实失败、原始帧输入及复算结果。每次使用新目录。请勿并发执行计时对照和插桩测试。
+
+```sh
+umask 077
+out="$(mktemp -d "$PWD/../ptm-check.XXXXXXXX")"
+make OUT="$out" regression
+python3 -IB tools/verify_run.py "$out/checks-Release"
+python3 -IB tools/m3_audit.py "$out/checks-Release"
+make OUT="$out/instrumented" diagnostics
+```
+
+新增的 `make test-m3` 覆盖 24 槽中断、真实协议演练、负面对照、导出和离线复算，仅运行本应用及其自有夹具。另可单独运行 `make debug`、`make release`、`make verify`、`make test`、`make test-integration`、`make test-replay`、`make test-load`。始终传同一个绝对 `OUT` 路径。后三项依赖已打包的 Release 应用。验证前请查看[协议和计划](docs/operations.md)、[资源口径](docs/metrics.md)、[适配器与替身](docs/adapter.md)。
+
+## 状态与限制
+
+- C11 核心，AppKit 菜单和系统框架桥接。开发签名仅用于本地验证。没有公证、系统级服务、自动更新或登录项。
+- 普通程序支持原生 ARM64 可执行文件、参数数组及本次成果回执。本版以保守的串行次序执行，同一用户是本地信任边界。只运行自己已审查的计划及程序。
+- 九槽、完整对照和整对恢复均使用独立夹具。窗口、渲染、受控时间与引擎结果为合成材料。真实引擎和游戏未启动，实际性能与正式资格均未验证。未绑定模板不能直接运行。
+- 不能证明的系统指标保留缺测。主机保护依赖明确事件和操作员确认。系统崩溃、物理掉盘和断电后写入完整性未做破坏性实测。脱敏导出请在分享前复核。
 
 ## Contributing
 

@@ -1,0 +1,89 @@
+SHELL := /bin/sh
+OUT ?= $(abspath ../ptm-output)
+MODE ?= Release
+B := $(OUT)/$(MODE)
+APP := $(B)/Plum Test Monitor.app
+BIN := $(APP)/Contents/MacOS
+BUILD := $(shell git rev-parse HEAD)
+CC := /usr/bin/clang
+FLAGS = -arch arm64 -mmacosx-version-min=26.0 -D_DARWIN_C_SOURCE -std=c11 -Wall -Wextra -Werror -Isrc -DPTM_BUILD='"$(BUILD)"' $(EXTRA)
+ifeq ($(MODE),Debug)
+FLAGS += -O0 -gline-tables-only
+else
+FLAGS += -O2
+endif
+export TMPDIR := $(OUT)/tmp
+export CLANG_MODULE_CACHE_PATH := $(OUT)/modules
+XML := -I$(shell xcrun --sdk macosx --show-sdk-path)/usr/include/libxml2
+METAL_LIBS := -lxml2 -framework CoreFoundation -framework Security -framework CoreGraphics -framework ImageIO
+WATCH := src/watch_worker.c src/watch_bridge.m src/watch.c src/adapter.c -framework AppKit -framework CoreGraphics -framework CoreFoundation -framework IOKit -lsqlite3
+CORE := src/metal.c src/score.c src/pairs.c src/watch.c src/vault.c src/common.c src/plan.c src/main.c src/host.c src/executor.c src/streams.c src/adapter.c
+EXPORT := src/export.c
+METRICS := src/metrics.c src/metrics_bridge.m -framework AppKit -framework CoreGraphics -framework IOKit -framework CoreFoundation
+.PHONY: debug release helpers package verify test test-integration test-replay
+release:
+	@$(MAKE) MODE=Release package
+debug:
+	@$(MAKE) MODE=Debug package
+helpers:
+	@mkdir -p "$(BIN)" "$(TMPDIR)" "$(APP)/Contents/Resources/plans"
+	$(CC) $(FLAGS) $(XML) $(CORE) $(EXPORT) $(METAL_LIBS) -lsqlite3 -lz -o "$(BIN)/ptm"
+	$(CC) $(FLAGS) $(XML) tests/fixture.c tests/metal_fixture.c tests/score_fixture.c src/score.c tests/metrics_load.c src/common.c src/adapter.c $(METAL_LIBS) -lz -lsqlite3 -o "$(BIN)/ptm-fixture"
+	$(CC) $(FLAGS) -fobjc-arc $(METRICS) -o "$(BIN)/ptm-sampler"
+	$(CC) $(FLAGS) -fobjc-arc $(WATCH) -o "$(BIN)/ptm-watch"
+package: helpers
+	$(CC) $(FLAGS) -fobjc-arc src/menu.m -framework AppKit -framework QuartzCore -o "$(BIN)/PlumTestMonitor"
+	cp plans/*.json "$(APP)/Contents/Resources/plans/"
+	cp Info.plist "$(APP)/Contents/Info.plist"
+	@for f in "$(BIN)"/*.dSYM; do if test -d "$$f"; then mkdir -p "$(B)/symbols"; mv "$$f" "$(B)/symbols/"; fi; done
+	@for f in "$(BIN)"/*; do codesign -f -s - --timestamp=none "$$f" || exit 1; done
+	codesign -f -s - --timestamp=none "$(APP)"
+verify:
+	@set -e; plutil -lint "$(APP)/Contents/Info.plist"; for f in "$(BIN)"/*; do file "$$f"; lipo -archs "$$f"; test "$$(lipo -archs "$$f")" = arm64; otool -L "$$f"; codesign --verify --strict --verbose=2 "$$f"; shasum -a 256 "$$f"; done
+	codesign --verify --deep --strict --verbose=2 "$(APP)"
+RESULT ?= $(OUT)/checks-$(MODE)
+test:
+	@mkdir -p "$(TMPDIR)" "$(RESULT)" "$(B)"
+	$(CC) $(FLAGS) src/common.c tests/core_test.c -lsqlite3 -o "$(B)/core-test"
+	"$(B)/core-test" > "$(RESULT)/core.log"
+	$(CC) $(FLAGS) src/adapter.c tests/adapter_test.c -lsqlite3 -o "$(B)/adapter-test"
+	"$(B)/adapter-test" "$(CURDIR)/plans" "$(RESULT)/protocol" > "$(RESULT)/protocol.log"
+	$(CC) $(FLAGS) -fobjc-arc -DPTM_METRIC_TEST $(METRICS) tests/metrics_test.c -o "$(B)/metrics-test"
+	"$(B)/metrics-test" > "$(RESULT)/metrics.log"
+	$(CC) $(FLAGS) src/vault.c tests/vault_test.c -lsqlite3 -o "$(B)/vault-test"
+	"$(B)/vault-test" "$(RESULT)" > "$(RESULT)/vault.log"
+	$(CC) $(FLAGS) src/score.c tests/score_fixture.c tests/score_test.c -lsqlite3 -o "$(B)/score-test"
+	"$(B)/score-test" "$(RESULT)/score" > "$(RESULT)/score.log"
+	$(CC) $(FLAGS) -fobjc-arc -DPTM_WATCH_TEST tests/watch_test.c $(WATCH) -o "$(B)/watch-test"
+	"$(B)/watch-test" "$(RESULT)" > "$(RESULT)/watch.log"
+	python3 -IB tools/score_audit.py --unit "$(RESULT)/score" > "$(RESULT)/score-audit.json"
+	$(CC) $(FLAGS) $(XML) tests/metal_test.c tests/metal_fixture.c tests/score_fixture.c src/common.c src/adapter.c src/watch.c src/score.c $(METAL_LIBS) -lz -lsqlite3 -o "$(B)/metal-test"
+	"$(B)/metal-test" "$(CURDIR)/plans" "$(RESULT)/metal-unit" > "$(RESULT)/metal.log"
+	@for f in core metrics protocol vault score watch metal; do tail -1 "$(RESULT)/$$f.log"; done
+test-integration:
+	python3 -IB tests/integration.py "$(APP)" "$(RESULT)/native"
+test-replay:
+	python3 -IB tests/replay.py "$(APP)" "$(RESULT)/replay"
+test-load:
+	python3 -IB tests/metrics_cycles.py "$(APP)" "$(RESULT)/cycles"
+	python3 -IB tools/overhead.py "$(APP)" "$(RESULT)/overhead"
+	python3 -IB tools/overhead.py --replay "$(RESULT)/overhead" > "$(RESULT)/overhead-recomputed.json"
+
+.PHONY: regression test-load diagnostics
+regression:
+	@$(MAKE) MODE=Debug package verify test
+	@$(MAKE) MODE=Release package verify test test-integration test-replay test-m3 test-load
+	python3 -IB tools/verify_run.py "$(OUT)/checks-Release" > "$(OUT)/recomputed.json"
+diagnostics:
+	@set -e; for tool in address undefined thread; do \
+	    $(MAKE) OUT="$(OUT)/$$tool" MODE=Debug EXTRA="-fsanitize=$$tool -fno-omit-frame-pointer -fno-sanitize-recover=all" helpers test; \
+	done
+
+
+.PHONY: test-m3 test-pairs
+test-pairs:
+	python3 -IB tests/pair_sweep.py "$(BIN)/ptm" "$(RESULT)/sweep"
+	python3 -IB tools/pair_audit.py "$(RESULT)/sweep" > "$(RESULT)/paired.json"
+test-m3: test-pairs
+	python3 -IB tests/m3.py "$(APP)" "$(RESULT)/m3"
+	python3 -IB tools/m3_audit.py "$(RESULT)" > "$(RESULT)/m3-recomputed.json"

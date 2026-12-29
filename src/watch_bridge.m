@@ -1,0 +1,241 @@
+#import "watch_internal.h"
+#import <AppKit/AppKit.h>
+#import <IOKit/IOKitLib.h>
+#import <IOKit/ps/IOPowerSources.h>
+#import <mach/mach.h>
+#import <sys/sysctl.h>
+
+static BOOL panel(CGRect *bounds) {
+    CGDirectDisplayID ids[2];
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(2, ids, &count) != kCGErrorSuccess || count != 1 ||
+        !CGDisplayIsBuiltin(ids[0]) || CGDisplayIsAsleep(ids[0]) || !CGDisplayIsMain(ids[0]))
+        return NO;
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(ids[0]);
+    if (!mode)
+        return NO;
+    CGRect rect = CGDisplayBounds(ids[0]);
+    BOOL ok = fabs(CGDisplayModeGetRefreshRate(mode) - 60.0) < 0.01 &&
+              CGDisplayModeGetPixelWidth(mode) == 2 * CGRectGetWidth(rect) &&
+              CGDisplayModeGetPixelHeight(mode) == 2 * CGRectGetHeight(rect);
+    CGDisplayModeRelease(mode);
+    if (bounds)
+        *bounds = rect;
+    return ok;
+}
+
+static BOOL console(void) {
+    NSDictionary *state = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    return [state[@"kCGSSessionOnConsoleKey"] boolValue] &&
+           [state[@"kCGSessionLoginDoneKey"] boolValue] &&
+           ![state[@"CGSSessionScreenIsLocked"] boolValue] &&
+           [state[@"kCGSSessionUserIDKey"] unsignedIntValue] == getuid();
+}
+
+int ptm_screen_permission(void) {
+    @autoreleasepool {
+        return CGPreflightScreenCaptureAccess();
+    }
+}
+
+static void window_server(ptm_conditions *out) {
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t n = 0;
+    if (sysctl(mib, 4, NULL, &n, NULL, 0) || n > 8192 * sizeof(struct kinfo_proc))
+        return;
+    n += 32 * sizeof(struct kinfo_proc);
+    struct kinfo_proc *rows = malloc(n);
+    if (!rows)
+        return;
+    if (!sysctl(mib, 4, rows, &n, NULL, 0)) {
+        for (size_t i = 0; i < n / sizeof(*rows); ++i) {
+            struct extern_proc *p = &rows[i].kp_proc;
+            if (!strcmp(p->p_comm, "WindowServer") && rows[i].kp_eproc.e_ucred.cr_uid != getuid()) {
+                if (out->ws) {
+                    out->ws = 0;
+                    break;
+                }
+                out->ws = p->p_pid;
+                out->ws_birth = p->p_starttime.tv_sec * 1000000LL + p->p_starttime.tv_usec;
+            }
+        }
+    }
+    free(rows);
+}
+
+/* No input contents, screen pixels, window titles or unrelated process names
+ * are retained. Authorization preflight is performed by a separate worker. */
+void ptm_watch_environment(ptm_conditions *out) {
+    @autoreleasepool {
+        *out = (ptm_conditions){.swapouts = -1, .swap_bytes = -1, .idle_ms = -1};
+        out->screen = panel(NULL);
+        out->unlocked = console();
+        out->low_power = NSProcessInfo.processInfo.lowPowerModeEnabled;
+        out->thermal = (int)NSProcessInfo.processInfo.thermalState;
+        double idle = INFINITY;
+        const CGEventType types[] = {1, 3, 5, 6, 10, 12, 22, 25};
+        for (size_t i = 0; i < sizeof types / sizeof *types; ++i) {
+            double v =
+                CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, types[i]);
+            if (!isfinite(v) || v < 0) {
+                idle = -1;
+                break;
+            }
+            idle = fmin(idle, v);
+        }
+        if (isfinite(idle) && idle >= 0 && idle < 1e12)
+            out->idle_ms = (long long)(idle * 1000);
+        CFTypeRef power = IOPSCopyPowerSourcesInfo();
+        if (power) {
+            CFStringRef source = IOPSGetProvidingPowerSourceType(power);
+            out->ac = source && CFEqual(source, CFSTR(kIOPMACPowerKey));
+            CFRelease(power);
+        }
+        io_registry_entry_t root = IORegistryEntryFromPath(kIOMainPortDefault, "IOService:/");
+        if (root) {
+            CFTypeRef lid =
+                IORegistryEntrySearchCFProperty(root, kIOServicePlane, CFSTR("AppleClamshellState"),
+                                                kCFAllocatorDefault, kIORegistryIterateRecursively);
+            out->lid = lid && CFEqual(lid, kCFBooleanFalse);
+            if (lid)
+                CFRelease(lid);
+            IOObjectRelease(root);
+        }
+        size_t len = sizeof out->pressure;
+        if (sysctlbyname("kern.memorystatus_vm_pressure_level", &out->pressure, &len, NULL, 0))
+            out->pressure = -1;
+        struct xsw_usage swap;
+        len = sizeof swap;
+        if (!sysctlbyname("vm.swapusage", &swap, &len, NULL, 0))
+            out->swap_bytes = (long long)swap.xsu_used;
+        host_t host = mach_host_self();
+        vm_statistics64_data_t vm;
+        mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+        if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count) == KERN_SUCCESS &&
+            count == HOST_VM_INFO64_COUNT)
+            out->swapouts = (long long)vm.swapouts;
+        mach_port_deallocate(mach_task_self(), host);
+        window_server(out);
+    }
+}
+
+void ptm_watch_desktop(ptm_observation *out) {
+    @autoreleasepool {
+        CGRect screen = CGRectZero;
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
+        out->display = panel(&screen) && console();
+        out->focused =
+            NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == out->owner.pid;
+        if (!out->display || !out->permission)
+            return;
+        NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        for (NSDictionary *window in windows) {
+            if ([window[(__bridge NSString *)kCGWindowOwnerPID] intValue] != out->owner.pid ||
+                [window[(__bridge NSString *)kCGWindowLayer] intValue] != 0)
+                continue;
+            CGRect rect;
+            if (!CGRectMakeWithDictionaryRepresentation(
+                    (__bridge CFDictionaryRef)window[(__bridge NSString *)kCGWindowBounds], &rect) ||
+                !CGRectContainsRect(screen, rect) || rect.size.width != 640 || rect.size.height < 400 ||
+                rect.size.height > 460)
+                continue;
+            out->x = (int)rect.origin.x;
+            out->y = (int)rect.origin.y;
+            out->width = (int)rect.size.width;
+            out->height = (int)rect.size.height;
+            out->window_id = [window[(__bridge NSString *)kCGWindowNumber] intValue];
+            ++out->onsite;
+        }
+    }
+}
+
+static NSString *text(id obj) { return [obj isKindOfClass:NSString.class] ? obj : @""; }
+
+/* Accept only structured, bounded rows. A single graphics warning, a word
+ * match or an isolated render fault is insufficient for a device emergency. */
+ptm_log_row ptm_watch_parse(const char *line, size_t size, const char *nonce, int pid, int ws) {
+    @autoreleasepool {
+        ptm_log_row out = {.kind = PTM_LOG_INVALID};
+        if (!size || size > (1U << 20))
+            return out;
+        NSData *bytes = [NSData dataWithBytes:line length:size];
+        NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:NULL];
+        if (![obj isKindOfClass:NSDictionary.class])
+            return out;
+        NSString *type = text(obj[@"eventType"]);
+        if ([obj[@"finished"] isKindOfClass:NSNumber.class] && [obj[@"finished"] boolValue] &&
+            [obj[@"count"] isKindOfClass:NSNumber.class]) {
+            out.kind = PTM_LOG_FOOTER;
+            out.count = [obj[@"count"] intValue];
+            return out;
+        }
+        if (!type.length || [type rangeOfString:@"loss" options:NSCaseInsensitiveSearch].length)
+            return out;
+        if (![type isEqual:@"logEvent"]) {
+            if ([@[
+                    @"traceEvent", @"signpostEvent", @"stateEvent", @"timesyncEvent",
+                    @"activityCreateEvent", @"activityTransitionEvent", @"userActionEvent"
+                ] containsObject:type])
+                out.kind = PTM_LOG_IGNORE;
+            return out;
+        }
+        id process = obj[@"processID"] ?: obj[@"processIdentifier"];
+        if (![process isKindOfClass:NSNumber.class])
+            return out;
+        out.pid = [process intValue];
+        NSString *stamp = text(obj[@"timestamp"]);
+        if (stamp.length >= 22) {
+            struct tm tm = {0};
+            const char *rest = strptime(stamp.UTF8String, "%Y-%m-%d %H:%M:%S", &tm);
+            long long ns = 0, unit = 100000000;
+            if (rest && *rest == '.') {
+                ++rest;
+                while (*rest >= '0' && *rest <= '9') {
+                    ns += (*rest++ - '0') * unit;
+                    unit /= 10;
+                }
+            }
+            int h = 0, m = 0;
+            if (rest && (*rest == '+' || *rest == '-') &&
+                (sscanf(rest + 1, "%2d%2d", &h, &m) == 2 || sscanf(rest + 1, "%2d:%2d", &h, &m) == 2))
+                out.wall_ns =
+                    (timegm(&tm) - (*rest == '-' ? -1 : 1) * (3600 * h + 60 * m)) * 1000000000LL + ns;
+        }
+        out.ws = out.pid == ws && ws > 1;
+        NSString *message = text(obj[@"eventMessage"]);
+        NSString *system = text(obj[@"subsystem"]);
+        NSString *category = text(obj[@"category"]);
+        out.kind = out.ws ? PTM_LOG_WS : PTM_LOG_IGNORE;
+        if ([system isEqual:@"org.plumlab.TestMonitor.watch"] && out.pid == pid) {
+            NSString *prefix = [NSString stringWithFormat:@"PTMW1-%s-", nonce];
+            if (![message hasPrefix:prefix])
+                return out;
+            NSString *suffix = [message substringFromIndex:prefix.length];
+            if ([suffix isEqual:@"pulse"]) {
+                out.kind = PTM_LOG_HEARTBEAT;
+            } else if (suffix.length == 1 && [suffix characterAtIndex:0] >= '0' &&
+                       [suffix characterAtIndex:0] <= '7') {
+                out.kind = PTM_LOG_MARKER;
+                out.number = suffix.intValue;
+            } else {
+                out.kind = PTM_LOG_INVALID;
+            }
+            return out;
+        }
+        BOOL severe = [text(obj[@"messageType"]).lowercaseString isEqual:@"fault"] ||
+                      [text(obj[@"messageType"]).lowercaseString isEqual:@"error"];
+        if (!severe)
+            return out;
+        BOOL gpu = [message localizedCaseInsensitiveContainsString:@"GPU reset"] ||
+                   [message localizedCaseInsensitiveContainsString:@"GPU restarted"] ||
+                   [message localizedCaseInsensitiveContainsString:@"GPU fault"];
+        BOOL renderer =
+            [system isEqual:@"com.apple.coreanimation"] && [category.lowercaseString isEqual:@"render"];
+        if ((out.pid == 0 && gpu) || (out.ws && renderer && gpu))
+            out.kind = PTM_LOG_FAULT;
+        else if (gpu || renderer)
+            out.kind = PTM_LOG_WARNING;
+        return out;
+    }
+}

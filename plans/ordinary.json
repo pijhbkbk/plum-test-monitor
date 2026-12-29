@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "name": "三步依赖测试",
+  "adapter": "fixture",
+  "steps": [
+    {
+      "id": "prepare",
+      "args": [
+        "ok"
+      ],
+      "image": "fixture",
+      "cwd": "attempt",
+      "depends": [],
+      "timeout_ms": 15000,
+      "resource": "serial",
+      "input": "sample-v1",
+      "unit": "point",
+      "success": "receipt"
+    },
+    {
+      "id": "check",
+      "args": [
+        "ok"
+      ],
+      "image": "fixture",
+      "cwd": "attempt",
+      "depends": [
+        "prepare"
+      ],
+      "timeout_ms": 15000,
+      "resource": "serial",
+      "input": "sample-v1",
+      "unit": "point",
+      "success": "receipt"
+    },
+    {
+      "id": "publish",
+      "args": [
+        "ok"
+      ],
+      "image": "fixture",
+      "cwd": "attempt",
+      "depends": [
+        "check"
+      ],
+      "timeout_ms": 15000,
+      "resource": "serial",
+      "input": "sample-v1",
+      "unit": "point",
+      "success": "receipt"
+    }
+  ]
+}
