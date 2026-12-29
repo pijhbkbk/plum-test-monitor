@@ -460,12 +460,36 @@ typedef struct {
     int lane, fd;
     pid_t child;
     int rows, footer, ws;
+    bool intro_seen;
     char *line;
     size_t used;
 } reader;
 
+// macOS 27.3.1 writes the normalized predicate to stdout before NDJSON.
+// Accept that exact preamble once on each matching live pipe. Never treat
+// it as a log event, heartbeat, receipt, archive row or proof of readiness.
+static bool stream_intro(const reader *lane, const char *line, size_t size) {
+    if (lane->run->fixture || lane->intro_seen || lane->rows || lane->footer ||
+        (lane->lane != 0 && lane->lane != 2) || !size || line[0] != 'F')
+        return false;
+    char expected[384];
+    const char *faults = "((processIdentifier == 0 OR process == \"WindowServer\") AND "
+                         "(logType == 16 OR logType == 17))";
+    int n = snprintf(expected, sizeof expected,
+                     "Filtering the log data using \"(subsystem == \"org.plumlab.TestMonitor.watch\" "
+                     "AND processIdentifier == %d) OR %s OR processIdentifier == %d\"",
+                     getpid(), lane->lane == 0 ? faults : "FALSEPREDICATE",
+                     lane->lane == 0 ? -1 : lane->run->ws);
+    return n > 0 && (size_t)n < sizeof expected && size == (size_t)n &&
+           !memcmp(line, expected, size);
+}
+
 static int emit_row(reader *lane, const char *line, size_t size) {
     watch_run *run = lane->run;
+    if (stream_intro(lane, line, size)) {
+        lane->intro_seen = true;
+        return 0;
+    }
     ptm_log_row item = ptm_watch_parse(line, size, run->nonce, getpid(), run->ws);
     if (item.kind == PTM_LOG_INVALID || lane->footer)
         return -1;
@@ -1160,7 +1184,50 @@ int main(int argc, char **argv) { return argc == 2 ? ptm_watch_worker(argv[1]) :
 #ifdef PTM_WATCH_TEST
 /* Synthetic messages enter the same bounded datagram reader as production.
  * These hooks are absent from the shipping helper. No live receipt is made. */
+static bool intro_test(void) {
+    watch_run source = {.ws = 448};
+    char first[384], second[384];
+    int a = snprintf(first, sizeof first, "Filtering the log data using \"(subsystem == "
+                     "\"org.plumlab.TestMonitor.watch\" AND processIdentifier == %d) OR "
+                     "((processIdentifier == 0 OR process == \"WindowServer\") AND "
+                     "(logType == 16 OR logType == 17)) OR processIdentifier == -1\"", getpid());
+    int b = snprintf(second, sizeof second, "Filtering the log data using \"(subsystem == "
+                     "\"org.plumlab.TestMonitor.watch\" AND processIdentifier == %d) OR "
+                     "FALSEPREDICATE OR processIdentifier == 448\"", getpid());
+    reader r = {.run = &source, .lane = 0, .endpoint = -1};
+    if (a <= 0 || b <= 0 || (size_t)a >= sizeof first || (size_t)b >= sizeof second ||
+        emit_row(&r, first, a) || r.rows || r.ws || !r.intro_seen ||
+        emit_row(&r, first, a) != -1 || emit_row(&r, "bad", 3) != -1)
+        return false;
+    r = (reader){.run = &source, .lane = 2, .endpoint = -1};
+    if (emit_row(&r, first, a) != -1 || emit_row(&r, second, b - 1) != -1 ||
+        emit_row(&r, second, b) || r.rows || r.ws || !r.intro_seen)
+        return false;
+    r = (reader){.run = &source, .lane = 4, .endpoint = -1};
+    if (emit_row(&r, second, b) != -1 || emit_row(&r, first, a) != -1)
+        return false;
+    r.lane = 2;
+    source.ws++;
+    if (emit_row(&r, second, b) != -1)
+        return false;
+    source.ws--;
+    const char data[] = "{\"eventType\":\"activityCreateEvent\"}";
+    if (emit_row(&r, data, sizeof data - 1) || r.rows != 1 || emit_row(&r, second, b) != -1)
+        return false;
+    r = (reader){.run = &source, .lane = 0, .endpoint = -1};
+    source.fixture = 1;
+    if (emit_row(&r, first, a) != -1)
+        return false;
+    source.fixture = 0;
+    first[a - 2] = '2';
+    return emit_row(&r, first, a) == -1 && !r.rows && !r.intro_seen;
+}
+
 int ptm_watch_channel_test(const char *root) {
+    if (!intro_test())
+        return 21;
+    puts("watch.intro two exact stream headers, zero events; duplicate, malformed, late, "
+         "misrouted, wrong identity, fixture and archive rejected");
     service s = {.role = TABLE};
     if (channels(s.sockets))
         return 1;
