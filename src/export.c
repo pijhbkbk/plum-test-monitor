@@ -1,0 +1,426 @@
+#include "ptm.h"
+#include <CommonCrypto/CommonDigest.h>
+#include <math.h>
+#include <sys/sysctl.h>
+#include <zlib.h>
+
+// ZIP32, stored entries. One export CLI per snapshot. All names below are
+// constants or decimal IDs. No directory traversal of the child's workspace.
+typedef struct {
+    char *data;
+    size_t n;
+    FILE *fp;
+} buffer;
+static void begin(buffer *b) {
+    *b = (buffer){0};
+    b->fp = open_memstream(&b->data, &b->n);
+    CHECK(b->fp);
+}
+static void finish(buffer *b) {
+    CHECK(!ferror(b->fp) && !fclose(b->fp));
+    b->fp = NULL;
+}
+static FILE *out;
+static buffer central, sums, gaps, report;
+static int files, missing, private_data;
+static i64 from_ns, until_ns;
+static void u16(FILE *f, unsigned v) {
+    fputc(v & 255, f);
+    fputc((v >> 8) & 255, f);
+}
+static void u32(FILE *f, unsigned v) {
+    u16(f, v);
+    u16(f, v >> 16);
+}
+static void entry(const char *name, const char *data, size_t n) {
+    CHECK(ftello(out) >= 0 && ftello(out) < UINT32_MAX - (i64)n - 512 && n < UINT32_MAX &&
+          files < 65534);
+    unsigned start = (unsigned)ftello(out), crc = (unsigned)crc32(0, (const Bytef *)data, (uInt)n);
+    for (int i = 0; i < 2; i++) {
+        FILE *f = i ? central.fp : out;
+        u32(f, i ? 0x02014b50 : 0x04034b50);
+        if (i)
+            u16(f, 20);
+        u16(f, 20);
+        u16(f, 0x800);
+        u16(f, 0);
+        u16(f, 0);
+        u16(f, 33);
+        u32(f, crc);
+        u32(f, (unsigned)n);
+        u32(f, (unsigned)n);
+        u16(f, (unsigned)strlen(name));
+        u16(f, 0);
+        if (i) {
+            u16(f, 0);
+            u16(f, 0);
+            u16(f, 0);
+            u32(f, 0);
+            u32(f, start);
+        }
+        fputs(name, f);
+    }
+    if (n)
+        CHECK(fwrite(data, 1, n, out) == n);
+    if (sums.fp) {
+        unsigned char digest[32];
+        CC_SHA256(data, (CC_LONG)n, digest);
+        for (int i = 0; i < 32; i++)
+            fprintf(sums.fp, "%02x", digest[i]);
+        fprintf(sums.fp, "  %s\n", name);
+    }
+    files++;
+}
+static void add(const char *name, buffer *b) {
+    finish(b);
+    entry(name, b->data, b->n);
+    free(b->data);
+}
+static void seal(void) {
+    finish(&sums);
+    entry("SHA256SUMS", sums.data, sums.n);
+    free(sums.data);
+    finish(&central);
+    size_t off = (size_t)ftello(out);
+    CHECK(off + central.n < UINT32_MAX && fwrite(central.data, 1, central.n, out) == central.n);
+    u32(out, 0x06054b50);
+    u16(out, 0);
+    u16(out, 0);
+    u16(out, files);
+    u16(out, files);
+    u32(out, (unsigned)central.n);
+    u32(out, (unsigned)off);
+    u16(out, 0);
+    free(central.data);
+}
+static void gap(int id, int stream, i64 off, i64 bytes, const char *why) {
+    fprintf(gaps.fp, "%d,%d,%lld,%lld,%s\n", id, stream, off, bytes, why);
+    missing++;
+}
+static void rows(buffer *b, const char *query, int json) {
+    sqlite3_stmt *stmt = NULL;
+    CHECK(sqlite3_prepare_v2(db, query, -1, &stmt, NULL) == SQLITE_OK);
+    int n = sqlite3_column_count(stmt);
+    if (!json)
+        for (int j = 0; j < n; j++)
+            fprintf(b->fp, "%s%s", sqlite3_column_name(stmt, j), j + 1 == n ? "\n" : ",");
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        for (int j = 0; j < n; j++) {
+            const char *s = (const char *)sqlite3_column_text(stmt, j);
+            if (!s)
+                s = "";
+            if (json)
+                fputs(s, b->fp);
+            else {
+                fputc('"', b->fp);
+                while (*s) {
+                    if (*s == '"')
+                        fputc('"', b->fp);
+                    fputc(*s++, b->fp);
+                }
+                fputc('"', b->fp);
+            }
+            fputc(j + 1 == n ? '\n' : ',', b->fp);
+        }
+    }
+    CHECK(rc == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+}
+static void table(const char *path, const char *query, int json) {
+    buffer b;
+    begin(&b);
+    rows(&b, query, json);
+    add(path, &b);
+}
+static void artifact(int id, const char *name) {
+    char src[256], dst[256];
+    size_t n = 0;
+    snprintf(src, sizeof src, "attempts/%d/%s", id, name);
+    snprintf(dst, sizeof dst, "streams/%d/%s", id, name);
+    char *s = ptm_read(src, 67108864, &n);
+    if (s) {
+        entry(dst, s, n);
+        free(s);
+    } else if (!access(src, F_OK))
+        gap(id, -1, 0, -1, "artifact-unreadable");
+}
+static int mask(char *data, size_t n) {
+    if (private_data)
+        return 1;
+
+    for (size_t i = 0; i < n; i++)
+        if ((unsigned char)data[i] >= 127 ||
+            ((unsigned char)data[i] < 32 && data[i] != '\n' && data[i] != '\r' && data[i] != '\t'))
+            return 0;
+    if (!simulated) {
+        memset(data, '*', n);
+        return 1;
+    }
+    // Parse entire prefixes before slicing. Preserve lengths so offset indexes
+    // are valid even when a private region crosses lines, chunks or the cutoff.
+    for (char *a = data; (a = strstr(a, "[PRIVATE]"));) {
+        char *b = strstr(a, "[/PRIVATE]");
+        size_t bytes = b ? (size_t)(b + 10 - a) : strlen(a);
+        memset(a, '*', bytes);
+        a += bytes;
+    }
+    return 1;
+}
+static void streams(int id, int complete, int text) {
+    char path[256], dst[256];
+    size_t sizes[2] = {0};
+    char *data[2];
+    int safe[2];
+    snprintf(path, sizeof path, "attempts/%d/index.csv", id);
+    char *index = ptm_read(path, 16777216, NULL);
+    if (!index) {
+        gap(id, -1, 0, -1, "index-unavailable");
+        return;
+    }
+    buffer log[2], map;
+    begin(&map);
+    fputs("seq,wall_ns,mono_ns,stream,offset,length,stored,original_offset\n", map.fp);
+    for (int i = 0; i < 2; i++) {
+        snprintf(path, sizeof path, "attempts/%d/%s.log", id, i ? "stderr" : "stdout");
+        data[i] = ptm_read(path, 67108864, &sizes[i]);
+        safe[i] = data[i] && mask(data[i], sizes[i]);
+        begin(&log[i]);
+        if (!safe[i])
+            gap(id, i, 0, sizes[i], "binary-or-oversize-private");
+    }
+    i64 pos[2] = {0};
+    char *cursor = index, *line;
+    while ((line = strsep(&cursor, "\n")) && cursor) {
+        i64 seq, wall, mono, start;
+        int k, n, ok;
+        if (sscanf(line, "%lld,%lld,%lld,%d,%lld,%d,%d", &seq, &wall, &mono, &k, &start, &n, &ok) != 7)
+            continue;
+        if (wall < from_ns || wall > until_ns || k < 0 || k > 1 || !safe[k])
+            continue;
+        if (!ok || start < 0 || n < 0 || (uint64_t)start > sizes[k] ||
+            (size_t)n > sizes[k] - (size_t)start) {
+            gap(id, k, start, n, "stream-short");
+            continue;
+        }
+        fwrite(data[k] + start, 1, n, log[k].fp);
+        fprintf(map.fp, "%lld,%lld,%lld,%d,%lld,%d,1,%lld\n", seq, wall, mono, k, pos[k], n, start);
+        pos[k] += n;
+    }
+    free(index);
+    for (int i = 0; i < 2; i++) {
+        free(data[i]);
+        finish(&log[i]);
+        snprintf(dst, sizeof dst, "streams/%d/%s.log", id, i ? "stderr" : "stdout");
+        if (text) {
+            fprintf(out, "\n[%s]\n", dst);
+            if (log[i].n)
+                fwrite(log[i].data, 1, log[i].n, out);
+        } else
+            entry(dst, log[i].data, log[i].n);
+        free(log[i].data);
+    }
+    if (text) {
+        finish(&map);
+        free(map.data);
+        return;
+    }
+    snprintf(dst, sizeof dst, "streams/%d/index.csv", id);
+    add(dst, &map);
+    if (complete && (private_data || simulated)) {
+        const char *names[] = {"receipt",   "program.log",  "cleanup.log",  "replay.txt",
+                               "tests.xml", "health-a.csv", "health-b.csv", "archive.csv",
+                               "cache.txt", "pack.txt",     "frames.csv",   NULL};
+        for (int i = 0; names[i]; i++)
+            artifact(id, names[i]);
+    }
+}
+static void samples(void) {
+    FILE *f = fopen("samples.csv", "r");
+    buffer b;
+    begin(&b);
+    if (f) {
+        char *line = NULL;
+        size_t cap = 0;
+        ssize_t n;
+        while ((n = getline(&line, &cap, f)) > 0 && line[n - 1] == '\n') {
+            i64 t = strtoll(line, NULL, 10);
+            if (!strncmp(line, "unix_ns,", 8) || (t >= from_ns && t <= until_ns))
+                fwrite(line, 1, n, b.fp);
+        }
+        free(line);
+        fclose(f);
+    } else
+        gap(0, -1, 0, -1, "samples-unavailable");
+    add("samples.csv", &b);
+}
+int ptm_export(const char *dest, const char *scope, const char *mode) {
+    private_data = SAME(mode, "private");
+    int text = SAME(mode, "text"), csv = SAME(mode, "csv"), only = 0;
+    if (*dest != '/' || (!text && !csv && !private_data && !SAME(mode, "safe")))
+        ptm_die("导出参数无效");
+    ptm_sql("begin");
+    i64 cutoff = ptm_int("select max(seq) from events");
+    until_ns = ptm_wall();
+    if (SAME(scope, "recent"))
+        from_ns = until_ns - 300000000000LL;
+    else if (!strncmp(scope, "attempt:", 8)) {
+        only = atoi(scope + 8);
+        CHECK(only > 0 && ptm_int("select count(*) from attempts where id=%d", only));
+    } else if (!strncmp(scope, "range:", 6)) {
+        double a, b;
+        CHECK(sscanf(scope + 6, "%lf:%lf", &a, &b) == 2 && a >= 0 && b >= a && b <= 9e9);
+        from_ns = (i64)(a * 1e9);
+        if (b * 1e9 < until_ns)
+            until_ns = (i64)(b * 1e9);
+    } else if (!SAME(scope, "all"))
+        ptm_die("范围无效");
+    ptm_sql("create temp table chosen as select * from attempts where (%d=0 or id=%d) and "
+            "start_ns<=%lld and coalesce(end_ns,%lld)>=%lld",
+            only, only, until_ns, until_ns, from_ns);
+    if (only) {
+        from_ns = ptm_int("select start_ns from chosen");
+        until_ns = ptm_int("select max(coalesce(end_ns,%lld),coalesce((select max(wall_ns) from events "
+                           "where attempt=%d),0)) from chosen",
+                           until_ns, only);
+    }
+    ptm_sql("create temp table selected as select * from events where wall_ns between %lld and %lld "
+            "and (%d=0 or attempt=%d)",
+            from_ns, until_ns, only, only);
+    if (!private_data) {
+        ptm_sql("create temp table sessions as select boot,row_number() over(order by min(seq)) n from "
+                "events group by boot;"
+                "update chosen set boot='session-'||(select n from sessions where "
+                "sessions.boot=chosen.boot);"
+                "update selected set boot='session-'||(select n from sessions where "
+                "sessions.boot=selected.boot);"
+                "update selected set detail=json_set(detail,'$.actor','operator-1') where "
+                "kind='decision';");
+    }
+    char temp[PATH_MAX];
+    CHECK(snprintf(temp, sizeof temp, "%s.XXXXXX", dest) < PATH_MAX);
+    int fd = mkstemp(temp);
+    CHECK(fd >= 0);
+    out = fdopen(fd, "wb");
+    CHECK(out);
+    begin(&gaps);
+    fputs("attempt,stream,offset,bytes,reason\n", gaps.fp);
+    if (csv) {
+        buffer b;
+        begin(&b);
+        rows(&b, "select * from chosen order by id", 0);
+        finish(&b);
+        fwrite(b.data, 1, b.n, out);
+        free(b.data);
+    } else {
+        if (!text) {
+            begin(&central);
+            begin(&sums);
+            begin(&report);
+            fprintf(report.fp,
+                    "# 梅花试验监测器 · 本地事实报告\n\n试验 %s，事件截止 "
+                    "%lld。模拟资格与真实成绩分开，正式计分未运行。\n\n|尝试|点位|前驱|PID|结果|依据|"
+                    "\n|---|---|---|---|---|---|\n",
+                    ptm_text("select run from control"), cutoff);
+            table("attempts.csv",
+                  "select c.*,s.unit,s.spec->>'side' as side,s.spec->>'mode' as mode,s.spec->>'stage' "
+                  "as stage from chosen c join steps s on s.id=c.point order by c.id",
+                  0);
+            table("processes.csv",
+                  "select a.id,a.pid,a.birth,a.boot,a.parent,s.sha,a.reaped_ns,a.raw,a.phase from "
+                  "chosen a join steps s on a.point=s.id where a.pid is not null order by a.id",
+                  0);
+            const char *event =
+                "select "
+                "json_object('seq',seq,'wall_ns',wall_ns,'mono_ns',mono_ns,'offset_s',utc_offset,'boot'"
+                ",boot,'source',source,'attempt',attempt,'kind',kind,'detail',detail) from selected";
+            table("events.jsonl", ptm_text("select %Q||' order by seq'", event), 1);
+            char *query = sqlite3_mprintf(
+                "%s where kind in "
+                "('decision','pending','reproduced','unconfirmed','handoff','protection') order by seq",
+                event);
+            table("decisions.jsonl", query, 1);
+            sqlite3_free(query);
+            table("evidence.csv", "select seq,attempt,kind,mono_ns from selected order by seq", 0);
+            table("actions.csv",
+                  "select seq,attempt,kind,detail from selected where kind in "
+                  "('decision','signal.9','pending','protection') order by seq",
+                  0);
+            if (private_data ||
+                (simulated && !ptm_int("select instr(body,'[PRIVATE]') or instr(body,'/Users/') or "
+                                       "instr(body,'/Volumes/') from plan"))) {
+                const char *p = ptm_text("select body from plan");
+                entry("plan.json", p, strlen(p));
+            } else
+                gap(0, -1, 0, -1, "plan-private");
+            samples();
+        }
+        sqlite3_stmt *stmt;
+        CHECK(sqlite3_prepare_v2(
+                  db,
+                  "select id,point,previous,pid,coalesce(result,'在途'),coalesce(reason,''),end_ns "
+                  "from chosen order by id",
+                  -1, &stmt, NULL) == SQLITE_OK);
+        int rc;
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            int id = sqlite3_column_int(stmt, 0);
+            if (!text)
+                fprintf(report.fp, "|%d|%s|%d|%d|%s|%s|\n", id, sqlite3_column_text(stmt, 1),
+                        sqlite3_column_int(stmt, 2), sqlite3_column_int(stmt, 3),
+                        sqlite3_column_text(stmt, 4), sqlite3_column_text(stmt, 5));
+            i64 end = sqlite3_column_int64(stmt, 6);
+            streams(id, end && end <= until_ns && end >= from_ns, text);
+        }
+        CHECK(rc == SQLITE_DONE);
+        sqlite3_finalize(stmt);
+    }
+    if (!text && !csv) {
+        int count = ptm_int("select count(*) from selected where kind='gap'");
+        if (count) {
+            sqlite3_stmt *loss = NULL;
+            CHECK(sqlite3_prepare_v2(
+                      db, "select attempt,detail from selected where kind='gap' order by seq", -1,
+                      &loss, NULL) == SQLITE_OK);
+            while (sqlite3_step(loss) == SQLITE_ROW) {
+                int id = sqlite3_column_int(loss, 0);
+                const char *value = (const char *)sqlite3_column_text(loss, 1);
+                if (ptm_int("select json_valid(%Q)", value))
+                    gap(id, ptm_int("select %Q->>'stream'", value),
+                        ptm_int("select %Q->>'offset'", value), ptm_int("select %Q->>'length'", value),
+                        ptm_text("select %Q->>'reason'", value));
+                else
+                    gap(id, -1, 0, -1, "see-gap-events");
+            }
+            sqlite3_finalize(loss);
+        }
+        add("gaps.csv", &gaps);
+        fprintf(report.fp,
+                "\n缺口 %d。详见 gaps.csv 和 events.jsonl。待决及干预按 decisions.jsonl "
+                "序号核对。流内顺序见 index.csv，跨流仅表示观察顺序。系统崩溃栈未授权读取。\n",
+                missing);
+        add("report.md", &report);
+        char os[128] = "unknown";
+        size_t len = sizeof os;
+        sysctlbyname("kern.osversion", os, &len, NULL, 0);
+        const char *manifest =
+            ptm_text("select "
+                     "json_object('version',1,'run_id',run,'build',build,'plan_sha256',hash,'os_build',"
+                     "%Q,'arch','arm64','scope',%Q,'from_ns',%lld,'until_ns',%lld,'cutoff',%lld,'"
+                     "private',%d,'gaps',%d,'clock','unix_ns + "
+                     "monotonic_raw','engine_scores',0,'display','samples.csv','crash_index','not "
+                     "collected') from control",
+                     os, scope, from_ns, until_ns, cutoff, private_data, missing);
+        entry("manifest.json", manifest, strlen(manifest));
+        seal();
+    } else {
+        finish(&gaps);
+        free(gaps.data);
+    }
+    ptm_sql("commit");
+    CHECK(!ferror(out) && !fflush(out) && !fsync(fd) && !fclose(out));
+    CHECK(!renamex_np(temp, dest, RENAME_EXCL));
+    char digest[65];
+    CHECK(ptm_hash(dest, digest));
+    printf("文件 %d · 缺口 %d · SHA256 %s\n", files ? files : 1, missing, digest);
+    return 0;
+}

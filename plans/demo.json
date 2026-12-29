@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "name": "恢复与待决演示",
+  "adapter": "fixture",
+  "steps": [
+    {
+      "id": "recover",
+      "args": [
+        "X."
+      ],
+      "image": "fixture",
+      "cwd": "attempt",
+      "depends": [],
+      "timeout_ms": 15000,
+      "resource": "serial",
+      "input": "sample-v1",
+      "unit": "point",
+      "success": "receipt"
+    },
+    {
+      "id": "gate",
+      "args": [
+        "XXXX"
+      ],
+      "image": "fixture",
+      "cwd": "attempt",
+      "depends": [
+        "recover"
+      ],
+      "timeout_ms": 15000,
+      "resource": "serial",
+      "input": "sample-v1",
+      "unit": "point",
+      "success": "receipt"
+    },
+    {
+      "id": "independent",
+      "args": [
+        "wait"
+      ],
+      "image": "fixture",
+      "cwd": "attempt",
+      "depends": [],
+      "timeout_ms": 15000,
+      "resource": "serial",
+      "input": "sample-v1",
+      "unit": "point",
+      "success": "receipt",
+      "after_attempts": {
+        "point": "gate",
+        "minimum": 3
+      }
+    }
+  ]
+}
