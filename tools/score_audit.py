@@ -153,7 +153,8 @@ def cpu(run, first, last, timestamps, pid):
     if a["end_ns"] >= b["begin_ns"] or abs(b["end_ns"] - a["begin_ns"] - 1000*us) > uncertainty:
         return unavailable("endpoint_invalid")
     out["cpu_uncertainty_ns"] = uncertainty
-    tid_ok = all(e.get("is_main")==1 and type(e.get("tid")) is int and e["tid"]>0 for e in (a,b)) and a["tid"]==b["tid"]
+    tid_ok = all(int_fields(e, ("is_main", "tid")) and e["is_main"] == 1 and
+                 0 < e["tid"] < 2**63 for e in (a,b)) and a["tid"] == b["tid"]
     delta = {}
     for k in subjects:
         x,y = [e.get(k+"_cpu_ns") for e in (a,b)]
@@ -178,12 +179,15 @@ def cpu(run, first, last, timestamps, pid):
 def frame_score(path, attempt, fixture):
     run = load(path/"run.json")
     mode, pid = attempt["mode"],int(attempt["pid"])
-    need(run["schema"]=="PlumRTS-1" and run["kind"]=="measure" and run["mode"] == mode and
+    need(int_fields(run, ("seed", "period", "first_frame", "last_frame", "boundary_frame")) and
+         type(run["cycle_logic"]) is list and all(type(x) is int for x in run["cycle_logic"]) and
+         run["schema"]=="PlumRTS-1" and run["kind"]=="measure" and run["mode"] == mode and
          run["status"]=="complete" and run["events_saved"] is True and run["seed"]==20261226 and
          run["period"]==240 and run["cycle_logic"]==workload(), "workload binding")
     need(run.get("score_source") == ("PTM-ISOLATED-1" if fixture else None), "source boundary")
     for config in (run["start_config"],run["end_config"]):
-        need(config["pid"] == pid and config["vsync"]==int(mode=="pace") and
+        need(int_fields(config, ("pid", "vsync", "max_fps")) and
+             config["pid"] == pid and config["vsync"]==int(mode=="pace") and
              config["max_fps"]==(60 if mode=="pace" else 0), "config identity")
     timestamps = []
     draws = {}
@@ -193,6 +197,7 @@ def frame_score(path, attempt, fixture):
         for i,row in enumerate(reader):
             need(i<65536 and len(row)==14 and all(x.isdecimal() for x in row), "event shape")
             v=list(map(int,row))
+            need(all(x < 2**63 for x in v) and v[1] <= (2**63-1)//10000, "frame integer range")
             phase=i%240
             if not i:
                 counters=v[12:14]
@@ -341,11 +346,13 @@ def launches_at_cutoff(manifest, attempts, steps, processes, bindings, events):
             need(intent is not None and decode_json(intent["detail"])["point"] == a["point"],
                  "launch binding: point")
         if not a["pid"]:
-            need(not ok and not launch and not group.get("waitpid"), "unlaunched attempt")
+            need(not ok and not launch and not group.get("waitpid") and
+                 not group.get("first-draw-read"), "unlaunched attempt")
             continue
         need(all(decimal(a[k]) for k in ("pid", "parent", "birth", "started_mono")) and
-             int(a["pid"]) > 1 and int(a["parent"]) > 1 and a["parent"] != a["pid"] and
-             int(a["started_mono"]) > 0 and a["boot"], "process identity")
+             1 < int(a["pid"]) < 2**31 and 1 < int(a["parent"]) < 2**31 and
+             a["parent"] != a["pid"] and int(a["birth"]) < 2**63 and
+             0 < int(a["started_mono"]) < 2**63 and a["boot"], "process identity")
         p = processes[i]
         b = bindings.get(i)
         if b:
@@ -384,14 +391,35 @@ def launches_at_cutoff(manifest, attempts, steps, processes, bindings, events):
                  (not ok or detail["confirmed"] == 1), "confirmed image binding")
             visible[i] = launch
         wait = group.get("waitpid")
+        draw = group.get("first-draw-read")
+        if draw:
+            # A failed attempt need not have drawn. When a receipt exists it
+            # must belong to this child even if the window stream is absent.
+            # The reader may finish draining a failed child's pipe after
+            # waitpid. Keep such late bytes only when the event order confirms
+            # that drain, never as qualification for a successful arm.
+            late_tail = (not ok and wait and wait["seq"] < draw["seq"] and
+                         decimal(draw["detail"]) and wait["mono_ns"] <= int(draw["detail"]))
+            need(b and decimal(draw["detail"]) and draw["boot"] == a["boot"] and
+                 draw["source"] == int(a["parent"]) and
+                 int(a["started_mono"]) <= int(draw["detail"]) <= draw["mono_ns"] and
+                 (not launch or (detail["confirmed"] == 1 and launch["seq"] < draw["seq"] and
+                                 launch["mono_ns"] <= int(draw["detail"]))) and
+                 (not a["reaped_ns"] or int(draw["detail"]) <= int(a["reaped_ns"]) or late_tail),
+                 "first draw generation")
         need(bool(a["raw"]) == bool(a["reaped_ns"]), "unpaired wait status")
         if complete or wait:
             need(bool(wait) == bool(a["reaped_ns"]), "missing wait event")
         if wait:
             status = decode_json(wait["detail"])
+            # A reaped projection intentionally hides cause until the host's
+            # return transaction. Do not promote an unknown origin to "".
+            if a["phase"] in ("returned", "committed"):
+                need(status.get("source") == a["cause"] == a["signal_origin"], "wait origin")
             need(wait["boot"] == a["boot"] and wait["source"] == int(a["parent"]) and
                  type(status["raw"]) is int and str(status["raw"]) == a["raw"] and
-                 decimal(a["reaped_ns"]) and int(a["reaped_ns"]) <= wait["mono_ns"] and
+                 decimal(a["reaped_ns"]) and
+                 int(a["started_mono"]) <= int(a["reaped_ns"]) <= wait["mono_ns"] and
                  (not launch or (launch["seq"] < wait["seq"] and
                                  launch["mono_ns"] <= int(a["reaped_ns"]))), "wait identity")
         if ok:
@@ -399,6 +427,7 @@ def launches_at_cutoff(manifest, attempts, steps, processes, bindings, events):
                  not a["cause"] and not a["signal_origin"] and a["result"] == "已完成",
                  "successful launch status")
     if complete:
+        need(set(markers) == {a["id"] for a in attempts}, "unbound attempt event")
         need(set(visible) == {i for i, group in markers.items() if "launch" in group},
              "unbound launch event")
     return visible, markers
@@ -431,6 +460,7 @@ def check_windows(path, manifest, a, launch, draw_event, *, qualified=False, ide
     mapped = False
     previous = 0
     geometry = None
+    proof_seen = False
     payload = path.read_bytes()
     need(not payload or payload.endswith(b"\n"), "partial window row")
     lines = payload.splitlines()
@@ -477,11 +507,17 @@ def check_windows(path, manifest, a, launch, draw_event, *, qualified=False, ide
                 geometry = rect
             else:
                 need(geometry == rect and t - previous <= 240_000_000, "window continuity")
+            # A v2 query can straddle first draw. Keep all rejection and
+            # continuity checks, but require a fresh foreground read too.
+            if not proof_seen and (not upgraded or sample >= draw):
+                need(t - draw <= 8_000_000_000, "late window proof")
+                proof_seen = True
         previous = t
     if qualified:
         need(mapped, "clock not observed")
         if draw is not None:
             need(geometry is not None and upper - previous <= 240_000_000, "window tail")
+            need(proof_seen, "no post-draw foreground sample")
     return lines
 
 
@@ -588,12 +624,13 @@ def verify_assembly(directory, manifest, steps, attempts, events):
         need(len(seals) == 1 and seals[0]["detail"] == record["proof_sha"] == app["export_proof_sha256"]
              and seals[0]["seq"] < published["seq"] == int(publication["seq"])
              and published["wall_ns"] == int(publication["wall_ns"]) and
-             decode_json(published["detail"]) == receipt and record["point"] == "C-export" and
+             record["point"] == "C-export" and
              record["arm_ok"] == "1" and record["raw"] == "0" and record["stream_ok"] == "1"
              and int(record["pid"]) == proof["pid"] and int(record["birth"]) == proof["birth_us"]
              and sha(directory/"streams"/str(export_id)/"metal-result.json") == record["proof_sha"]
              and any(e["attempt"] == export_id and e["kind"] == "handoff" and
                      e["seq"] < published["seq"] for e in events), "export handoff or publication")
+        compare(decode_json(published["detail"]), receipt, "publication receipt")
     expected = {"A":"30f6cf308f9a9ed3a8d89a677153684aa8fea7392a2cc2bafc90ae6da9adb0b9",
                 "C":"08163721a1981c90423892923f78fafeaef87d4e6fe8b4fed983550d38182f77"}
     for role in "AC":
@@ -665,6 +702,15 @@ def verify_assembly(directory, manifest, steps, attempts, events):
                 need(drain["launch_ns"] == launch["mono_ns"], "window launch identity")
 
 
+def check_commit(commit, run_id, unit, mode, version, ids):
+    fields = decode_json(commit["detail"])
+    need(type(commit["attempt"]) is int and int_fields(fields, ("pair_attempt", "first", "second")) and
+         fields["run"] == run_id and fields["pair_id"] == unit and fields["mode"] == mode and
+         fields["state"] == "accepted" and fields["pair_attempt"] == version and
+         [fields["first"], fields["second"]] == ids and commit["attempt"] == ids[1],
+         "commit identity")
+
+
 def audit(directory,unit_test=False):
     if unit_test:
         manifest,steps={"adapter":"metal_fixture"},{}
@@ -675,13 +721,15 @@ def audit(directory,unit_test=False):
         events=[decode_json(line) for line in (directory/"events.jsonl").read_text().splitlines()]
         if manifest.get("protocol") == 3:
             need(int_fields(manifest, ("from_ns", "until_ns", "cutoff")) and
-                 all(int_fields(e, ("seq", "mono_ns", "wall_ns", "attempt", "source")) for e in events),
+                 all(int_fields(e, ("seq", "mono_ns", "wall_ns", "attempt", "source", "offset_s"))
+                     for e in events),
                  "launch binding: event fields")
         need(all(manifest["from_ns"]<=e["wall_ns"]<=manifest["until_ns"] for e in events),
              "events outside requested interval")
         need(len({e["seq"] for e in events})==len(events),"duplicate event")
         if manifest["scope"]=="all":
-            need([e["seq"] for e in events]==list(range(1,manifest["cutoff"]+1)),"event coverage")
+            need(manifest["cutoff"] == len(events) and
+                 all(e["seq"] == i for i, e in enumerate(events, 1)), "event coverage")
     fixture=manifest["adapter"]=="metal_fixture"
     score=load(directory/"score.json")
     index_witness=14695981039346656037
@@ -743,10 +791,8 @@ def audit(directory,unit_test=False):
                 closed=int(group[0]["closed_seq"])
                 commit=[e for e in events if e["seq"]==closed and e["kind"]=="pair-commit"]
                 need(len(commit)==1,"unconfirmed pair")
-                fields=json.loads(commit[0]["detail"])
-                need(fields["run"]==manifest["run_id"] and fields["pair_id"]==unit and
-                     fields["mode"]==mode and fields["pair_attempt"]==version and
-                     [fields["first"],fields["second"]]==[int(r["id"]) for r in selected],"commit identity")
+                check_commit(commit[0], manifest["run_id"], unit, mode, version,
+                             [int(r["id"]) for r in selected])
                 for r in selected:
                     attempt=int(r["id"])
                     markers=[e for e in events if e["attempt"]==attempt]

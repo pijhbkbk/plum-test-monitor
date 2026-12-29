@@ -8,7 +8,8 @@ import tempfile
 from unittest import TestCase, defaultTestLoader, TextTestRunner
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from score_audit import audit, check_windows, launches_at_cutoff, load, need, rows
+from score_audit import (FRONT_FIELDS, audit, check_commit, check_windows, cpu, frame_score,
+                         launches_at_cutoff, load, need, rows, workload)
 
 
 def event(seq, kind, instant, detail):
@@ -24,7 +25,7 @@ class Replay(TestCase):
         self.attempt = dict(id="3", point="smoke-pace-A", pid="73", boot="session-1",
                             parent="71", birth="91", image_sha="b"*64, input_hash="a"*64,
                             started_mono="95", raw="256", reaped_ns="900000137", phase="committed",
-                            arm_ok="0", eligible="0", **self.step)
+                            arm_ok="0", eligible="0", cause="", signal_origin="", **self.step)
         self.process = dict(role="A", source_image_sha256="c"*64, pck_sha256="d"*64,
                             assembly_sha256="e"*64)
         self.link = dict(role="A", source_sha="c"*64, pck="d"*64, assembly_sha="e"*64,
@@ -34,7 +35,7 @@ class Replay(TestCase):
         self.intent = event(1, "intent", 96, {"point": "smoke-pace-A"})
         self.claim = event(2, "claim", 97, "host")
         self.launch = event(3, "launch", 100, self.detail)
-        self.wait = event(4, "waitpid", 900000139, {"raw": 256})
+        self.wait = event(5, "waitpid", 900000139, {"raw": 256, "source": ""})
         self.draw = event(4, "first-draw-read", 500, "400")
         self.row = dict(run="fixture-run", attempt=3, fixture=1, pid=73, birth_us=91,
                         mono_ns=900000110, focused=1, permission=1, screen_ok=1, onscreen=1,
@@ -61,6 +62,12 @@ class Replay(TestCase):
             self.launches(confirmed=0, sha=image)
             with self.assertRaisesRegex(ValueError, "confirmed image binding"):
                 self.launches(confirmed=1, sha=image)
+
+    def test_unknown_birth_requires_unconfirmed(self):
+        self.attempt.update(birth="0", image_sha="")
+        self.launches(confirmed=0, birth_us=0, sha="")
+        with self.assertRaisesRegex(ValueError, "confirmed image binding"):
+            self.launches(confirmed=1, birth_us=0, sha="")
 
     def test_unconfirmed_cannot_pass(self):
         self.attempt.update(arm_ok="1", eligible="1")
@@ -92,6 +99,103 @@ class Replay(TestCase):
                      ("parent", 70), ("argv_sha256", "1"*64), ("assembly_sha256", "2"*64)):
             with self.subTest(field=k, value=v), self.assertRaises(ValueError):
                 self.launches(**{k:v})
+
+    def test_failed_draw_provenance(self):
+        def replay(draw, launch=self.launch):
+            return launches_at_cutoff(self.meta, [self.attempt], {"smoke-pace-A": self.step},
+                                      {"3": self.process}, {"3": self.link},
+                                      [self.intent, self.claim, launch, draw, self.wait])
+        replay(self.draw)
+        replay(event(6, "first-draw-read", 900000143, "900000140"))  # late pipe drain
+        for changes in (dict(source=72), dict(boot="old"), dict(seq=2), dict(detail="99"),
+                        dict(detail="501"), dict(detail="900000138", mono_ns=900000138),
+                        dict(detail="400.0")):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "first draw"):
+                replay(dict(self.draw, **changes))
+        launch = dict(self.launch, detail=json.dumps(dict(self.detail, confirmed=0)))
+        with self.assertRaisesRegex(ValueError, "first draw"):
+            replay(self.draw, launch)
+
+    def test_wait_origin_projection(self):
+        self.attempt.update(cause="protection", signal_origin="protection", raw="9")
+        self.wait["detail"] = json.dumps(dict(source="protection", raw=9))
+        self.launches()
+        self.wait["detail"] = json.dumps(dict(source="", raw=9))
+        with self.assertRaisesRegex(ValueError, "wait origin"):
+            self.launches()
+        # The pre-tail projection deliberately clears the cause.
+        self.attempt.update(cause="", phase="reaped")
+        self.wait["detail"] = json.dumps(dict(source="protection", raw=9))
+        self.launches()
+
+    def test_commit_integer_and_owner(self):
+        fields = dict(run="sample", mode="pace", pair_id="pace-1", pair_attempt=1,
+                      first=3, second=4, state="accepted")
+
+        def verify(attempt=4, **changes):
+            commit = dict(attempt=attempt, detail=json.dumps(dict(fields, **changes)))
+            check_commit(commit, "sample", "pace-1", "pace", 1, [3, 4])
+
+        verify()
+        for change in (dict(first=3.), dict(second=4.), dict(pair_attempt=True),
+                       dict(pair_attempt=1.), dict(state="retired"), dict(attempt=3), dict(attempt=4.)):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "commit identity"):
+                verify(**change)
+
+    def test_crossing_draw(self):
+        self.draw.update(detail="660000111", mono_ns=660000112)
+        # One nanosecond before the draw, still within the original 240 ms limit.
+        with self.assertRaisesRegex(ValueError, "post-draw foreground"):
+            self.windows(self.row, good=True)
+        self.windows(self.row)  # Retain a failed observation without awarding proof.
+        self.windows(dict(self.row, front_ns=660000111), good=True)
+        fresh = dict(self.row, begin_ns=900000111, front_ns=900000111, mono_ns=900000120, front_seq=2)
+        self.windows(self.row, fresh, good=True)
+        for changes in (dict(permission=0), dict(focused=0, foreground=0), dict(onscreen=0),
+                        dict(x=99), dict(window_id=9)):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.windows(dict(self.row, **changes), fresh, good=True)
+        self.attempt.update(reaped_ns="1140000111")
+        with self.assertRaisesRegex(ValueError, "window continuity"):
+            self.windows(self.row, dict(fresh, mono_ns=1140000111, begin_ns=900000112,
+                                        front_ns=900000112), good=True)
+        # Historical v1 does not claim a separate sampling instant.
+        del self.meta["front_schema"]
+        self.attempt.update(reaped_ns="900000137")
+        self.windows({k:v for k,v in self.row.items() if k not in FRONT_FIELDS}, good=True)
+
+    def test_strict_measure_fields(self):
+        # Invalid values must be caught before reading any other asset.
+        config = dict(pid=7, vsync=1, max_fps=60)
+        meta = dict(schema="PlumRTS-1", kind="measure", mode="pace", status="complete",
+                    events_saved=True, seed=20261226, period=240, cycle_logic=workload(),
+                    first_frame=0, last_frame=9, boundary_frame=5, score_source="PTM-ISOLATED-1",
+                    start_config=config, end_config=config)
+        with tempfile.TemporaryDirectory() as folder:
+            p = Path(folder)
+            for change in (dict(seed=20261226.), dict(period=240.), dict(first_frame=False),
+                           dict(last_frame=9.), dict(boundary_frame=5.),
+                           dict(cycle_logic=[float(workload()[0]), *workload()[1:]]),
+                           dict(start_config=dict(config,vsync=True)),
+                           dict(end_config=dict(config,pid=7.)),
+                           dict(end_config=dict(config,max_fps=60.))):
+                (p/"run.json").write_text(json.dumps(dict(meta, **change)))
+                with self.subTest(key=next(iter(change))), self.assertRaisesRegex(
+                        ValueError, "workload binding|config identity"):
+                    frame_score(p, dict(pid="7", mode="pace"), True)
+
+    def test_main_flag_requires_integer(self):
+        first = dict(ok=1, error=0, pid=7, tid=8, is_main=1, frame=0, event_us=100,
+                     begin_ns=100000, end_ns=100001, entry_us=100, after_us=101,
+                     main_cpu_ns=500, process_cpu_ns=700)
+        last = dict(first, frame=1, event_us=200, entry_us=200, after_us=201, begin_ns=200000,
+                    end_ns=200001, main_cpu_ns=1500, process_cpu_ns=2000)
+        for flag in (True, 1.0):
+            data = dict(clock_present=True, cpu_open=dict(first, is_main=flag), cpu_close=last)
+            result = cpu(data, 0, 1, [100, 200], 7)
+            self.assertEqual(result["main_cpu_issue"], "thread_identity")
+            self.assertIsNone(result["main_cpu_ms_frame"])
+            self.assertIsNotNone(result["process_cpu_ms_frame"])
 
     def test_projection(self):
         def project(events):
