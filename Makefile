@@ -75,14 +75,18 @@ test-replay:
 	python3 -IB tests/replay.py "$(APP)" "$(RESULT)/replay"
 test-load:
 	python3 -IB tests/metrics_cycles.py "$(APP)" "$(RESULT)/cycles"
+ifeq ($(PTM_OFFLINE_ONLY),1)
+	python3 -IB tools/headless_load.py "$(APP)" "$(RESULT)/overhead"
+else
 	python3 -IB tools/overhead.py "$(APP)" "$(RESULT)/overhead"
 	python3 -IB tools/overhead.py --replay "$(RESULT)/overhead" > "$(RESULT)/overhead-recomputed.json"
+endif
 
 .PHONY: regression test-load diagnostics
 regression:
 	@$(MAKE) MODE=Debug package verify test
 	@$(MAKE) MODE=Release package verify test test-integration test-replay test-m3 test-m31 test-load
-	python3 -IB tools/verify_run.py "$(OUT)/checks-Release" > "$(OUT)/recomputed.json"
+	python3 -IB tools/verify_run.py "$(OUT)/checks-Release" $(if $(filter 1,$(PTM_OFFLINE_ONLY)),--headless) > "$(OUT)/recomputed.json"
 diagnostics:
 	@set -e; for tool in address undefined thread; do \
 	    $(MAKE) OUT="$(OUT)/$$tool" MODE=Debug EXTRA="-fsanitize=$$tool -fno-omit-frame-pointer -fno-sanitize-recover=all" helpers test; \

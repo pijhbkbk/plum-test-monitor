@@ -61,7 +61,7 @@ def command(args, log, env):
             "system_us": round((after.ru_stime - usage.ru_stime) * 1e6)}
 
 
-def measure(app, out, plan):
+def measure(app, out, plan, *, order=ORDER):
     binary = app / "Contents" / "MacOS"
     images = {}
     for name in ("PlumTestMonitor", "ptm", "ptm-fixture", "ptm-sampler"):
@@ -80,8 +80,8 @@ def measure(app, out, plan):
     raw.mkdir()
     private.mkdir()
     write_json(raw / "inputs.json", {"images": images, "plan_sha256": plan_hash,
-                                     "rounds": ORDER, "period_ns": PERIOD})
-    for block, modes in enumerate(ORDER, 1):
+                                     "rounds": order, "period_ns": PERIOD})
+    for block, modes in enumerate(order, 1):
         for mode in modes:
             key = f"{block}-{mode}"
             print("PTM-36", key, flush=True)

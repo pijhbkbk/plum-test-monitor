@@ -14,7 +14,7 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def check(root):
+def check(root, *, offline=False):
     output = {'native':{},'replay':{}}
     native = root / 'native'
     for case in ('ordinary','twice','alternating','separate','negative','missing','decide',
@@ -40,8 +40,8 @@ def check(root):
         require(bool(a['raw'])==('waitpid' in hits) and bool(a['pid'])==('launch' in hits)
                 and bool(a['result'])==('commit' in hits),'range future result')
     output['time_slices']=len(cuts)
-    for key in ('process','recent','whole','range','binary-safe','ui-all','ui-process',
-                'ui-range','ui-recent'):
+    ui_exports = () if offline else ('ui-all','ui-process','ui-range','ui-recent')
+    for key in ('process','recent','whole','range','binary-safe',*ui_exports):
         folder = native/key
         verify(folder)
         manifest = read(folder/'manifest.json')
@@ -60,7 +60,12 @@ def check(root):
         expected = read(root/'replay'/(key+'.json'))
         require(all(actual[k]==expected[k] for k in actual),'replay comparison '+key)
         output['replay'][key] = {k:v for k,v in actual.items() if k!='pairs'}
-    data = replay(root/'overhead')
+    if offline:
+        from headless_load import recheck
+        output['not_run'] = ['UI lifecycle', 'UI-driven export', 'panel capture', 'panel load']
+        data = recheck(root/'overhead')
+    else:
+        data = replay(root/'overhead')
     require(data == read(root/'overhead'/'summary.json'),'load comparison')
     output['load_sha256'] = hashlib.sha256(json.dumps(data,sort_keys=True).encode()).hexdigest()
     revisions = {v['build'] for batch in ('native','replay') for v in output[batch].values()}
@@ -70,4 +75,5 @@ def check(root):
 
 
 if __name__=='__main__':
-    print(json.dumps(check(Path(sys.argv[1])),ensure_ascii=False,sort_keys=True,indent=2))
+    require(sys.argv[2:] in ([], ['--headless']), 'options')
+    print(json.dumps(check(Path(sys.argv[1]), offline=bool(sys.argv[2:])),ensure_ascii=False,sort_keys=True,indent=2))

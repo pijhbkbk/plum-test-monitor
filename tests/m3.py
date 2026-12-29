@@ -134,8 +134,11 @@ class Lab:
         data['steps'][1]['depends']=['p0']
         with self.run('blocked',data) as r:
             wait(lambda:(r/'done').exists())
-            subprocess.run([self.bin/'PlumTestMonitor','--panel',r,'--capture-status'],env=self.env,check=True,timeout=25)
-            require((r/'status.png').stat().st_size>1000,'blocked view')
+            if os.environ.get('PTM_OFFLINE_ONLY') == '1':
+                print('NOT_RUN: panel capture for blocked state, checking native state and archive')
+            else:
+                subprocess.run([self.bin/'PlumTestMonitor','--panel',r,'--capture-status'],env=self.env,check=True,timeout=25)
+                require((r/'status.png').stat().st_size>1000,'blocked view')
         state=read(r/'status.json')
         _,a,p,e=self.archive(r,'blocked')
         require([x['point'] for x in a]==['p0','p2'] and state['state']=='受阻' and
@@ -316,6 +319,19 @@ class Lab:
                     self.action(r,'pause','-',0)
             m,a,p,e=self.archive(r,fault)
             require(not sum(int(x['eligible']) for x in a if x['id']==str(slot)), 'bad arm')
+            if fault == 'focus':
+                # Only an isolated failure. Do not reinterpret the fixture's
+                # incorrect starting focus as a proven end-of-run transition.
+                from audit_m32 import replay_control
+                folder = self.root/'focus-evidence'
+                unpack_run(self.root/'focus.zip', folder)
+                replay_control(folder)
+                observed = rows((folder/'smoke-observations.csv').read_bytes())
+                first, = [v for v in observed if int(v['id']) == slot]
+                require(first['process_symptom'] == 'proof.invalid' and first['scene'] == 'NA'
+                        and first['window_status'] == 'NA' and first['scored'] == '0',
+                        'uncorroborated smoke attribution')
+                require('场景证据' in (folder/'report.md').read_text(), 'missing smoke report')
             self.record(fault,point=a[slot-1]['point'],attempt=slot,result=row[0],reason=row[1],
                         raw=row[2],recovered=fault!='negative')
 
