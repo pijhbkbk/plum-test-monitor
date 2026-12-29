@@ -43,3 +43,18 @@ python3 -IB tests/score_crosscheck.py "$R10_ARITHMETIC" "$RESULT/score"
 交叉检查覆盖 24 组逐臂帧统计、两种顺序、十组判断输入和两种模式的区间。原始资料和复核日志只保存在本地。通过这些检查只能说明算法在相应输入下相符，不能推断真实渲染性能。
 
 M3.1 在原口径之外核对同一装配及正确实启角色，见[运行包核对](assembly.md)。清单、时钟或导出证据的缺口不改变原始账本。
+
+## M3.2 的失败证据
+
+完整导出也核对未合格尝试的启动、直接父进程、角色、代次、镜像、等待和实际存在的窗口。未确认的进程仍不得计分。启动失败可以没有窗口。局部投影只核对可见范围，不从未来补数据。窗口 v2 的四值前台状态和时标见[看护记录](watch.md)。
+
+进程症状写入 failure_signatures.symptom，重试与第三次转人工仍按原同点同症状累计。场景前缀能核实时，signature 另存 scene.draw_mismatch 或 scene.window_drift.focus，confidence 为 scene-prefix。scene-observation 保存分项计数、零基末帧和独立窗口诊断。旧事件及新事件中的 reproduced 指进程症状，不能推断同一根因。缺少佐证不产生场景标签。smoke-observations.csv 与报告按所选事件截点列出进程、场景、窗口与计分。NA 不表示通过。冒烟即使成功也没有正式成绩。
+
+在仓库根目录为每条命令提供独立的全新绝对输出目录。以下显式离线模式只使用隔离夹具，不打开面板、不执行真实看护、引擎或权限查询。面板生命周期、界面导出、界面负载和状态截图单列未运行。默认 regression 保留原面板验证。
+
+~~~sh
+PTM_OFFLINE_ONLY=1 make OUT="$OUT" regression
+PTM_OFFLINE_ONLY=1 make OUT="$SAN" diagnostics
+python3 -IB tests/audit_m32.py --replay "$OUT/checks-Release/m3/focus-evidence"
+python3 -IB tests/timing_audit.py "$OUT/checks-Release/m3/shape"
+~~~
