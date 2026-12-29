@@ -321,8 +321,11 @@ static bool shape(sqlite3 *db, const char *spec, int i, bool fixture, char *imag
     return ok && field(db, spec, "$.sha256", pin, 65);
 }
 bool ptm_metal_spec(sqlite3 *sql, const char *point, int fixture) {
+    if (!sql || !point || (fixture != 0 && fixture != 1))
+        return false;
     int n = index_of(point), first;
-    if (n < 0)
+    int role = image_index(n, point);
+    if (role < 0 || (size_t)role >= COUNT(binaries))
         return false;
     char q[512], spec[8192], path[PATH_MAX], pin[65] = "";
     snprintf(q, sizeof q, "select spec from steps,plan where ord=%d and id='%s' and "
@@ -330,7 +333,7 @@ bool ptm_metal_spec(sqlite3 *sql, const char *point, int fixture) {
              "and body->>'$.profile.release_pack'='bundle_resources_v1'", n + 1, point, n);
     return load(sql, q, NULL, spec, sizeof spec) &&
            shape(sql, spec, n, fixture, path, pin, &first) &&
-           (fixture || SAME(pin, binaries[image_index(n, point)]));
+           (fixture || SAME(pin, binaries[role]));
 }
 
 static bool release_paths(const char *image, char *clock) {

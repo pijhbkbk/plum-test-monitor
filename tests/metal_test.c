@@ -133,6 +133,9 @@ static void files(const char *root) {
     EXPECT("empty context rejected before reading properties", !config(&c, "{}"));
     strlcpy(c.point, "smoke-pace-C", sizeof c.point);
     EXPECT("wrong side cannot select image", image_index(c.n, c.point) == -1);
+    EXPECT("no role on null point", !ptm_metal_spec(c.sql, NULL, 0));
+    EXPECT("invalid role never indexes source table", !ptm_metal_spec(c.sql, "invalid", 0));
+    EXPECT("no unspecified domain", !ptm_metal_spec(c.sql, "smoke-pace-A", -1));
     strlcpy(c.point, "smoke-pace-A", sizeof c.point);
     EXPECT("scene properties",
            run && field(c.sql, run, "$.start_config", config_text, sizeof config_text) &&
