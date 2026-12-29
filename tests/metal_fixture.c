@@ -3,6 +3,8 @@
 #include "score.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <inttypes.h>
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <zlib.h>
 
 // Separate test binary only. It emits protocol artifacts, never an eligibility
@@ -179,6 +181,8 @@ static int pack(void) {
         memcpy(output + at + 16, md5[i], 16);
         at += 36;
     }
+    if (fault("same-pack"))
+        memcpy(output + 40, "R10!", 4);
     if (fault("bad-pck"))
         output[105] ^= 1;
     NEED(write_bytes("PlumRTS.pck", output, at));
@@ -242,7 +246,7 @@ static bool shots(FILE *out) {
         int n = i == 0 ? 0 : i == 1 ? 60 : 240;
         char path[64], hash[65];
         snprintf(path, sizeof path, "raw/smoke-%03d.png", n);
-        if (!diagnostic_png(path, n % 240) || !ptm_hash(path, hash))
+        if (!diagnostic_png(path, fault("bad-pixel") && n == 60 ? 0 : n % 240) || !ptm_hash(path, hash))
             return false;
         fprintf(out,
                 "%s\"%s\":{\"sha256\":\"%s\",\"equals_first\":%s,\"phase\":%d,\"logic\":%" PRId64
@@ -257,6 +261,8 @@ static void service(FILE *f) {
     fputs("\"commands\":[", f);
     for (int i = 0; i < 6; i++) {
         int n = req[i] < 0 ? 7 : req[i];
+        if (fault("bad-service") && i == 0)
+            n++;
         fprintf(f, "%s{\"requested\":%d,\"published\":%d,\"words\":[3,%d,0,0,0,6,%d,0,0,0,9,%d,0,0,0]}",
                 i ? "," : "", req[i], req[i], n, n, n);
     }
@@ -305,6 +311,12 @@ static int visual(const char *point) {
         pid, point[strlen(point) - 1] == 'A' ? PTM_METAL_A : PTM_METAL_C,
         fault("backend") ? "other" : "metal", pace, pace || fault("free-lock") ? 60 : 0,
         fault("focus") ? "false" : "true");
+    if (fault("real-points")) {
+        char *points = strstr(cfg,"[640,400]");
+        NEED(points && strlen(cfg)+4 < sizeof cfg);
+        memmove(points+13,points+9,strlen(points+9)+1);
+        memcpy(points,"[640.0,400.0]",13);
+    }
     puts("PTM isolated Metal / Mobile / Apple M1");
     printf("PLUM_RTS_CONFIG %s\n", cfg);
     if (!fault("no-draw"))
@@ -334,24 +346,100 @@ static int visual(const char *point) {
     if (smoke)
         NEED(shots(f));
     fputs("},\"service\":{", f);
-    if (svc)
+    if (svc && !fault("partial-service"))
         service(f);
     fputs("}}\n", f);
     NEED(!ferror(f) && !fclose(f));
     printf("PLUM_RTS_END complete  saved=true events=%d\n", events);
     return 0;
 }
+// Independent parser. No plan or PTM user-supplied expected arguments are read.
+static bool equal_args(int argc, char **argv, const char *const expected[]) {
+    int i = 1;
+    for (; expected[i-1]; ++i)
+        if (i >= argc || !SAME(argv[i], expected[i-1]))
+            return false;
+    return i == argc;
+}
+static bool arguments(const char *point, int argc, char **argv) {
+    char root[PATH_MAX], dir[PATH_MAX], output[PATH_MAX], project[PATH_MAX], pack_file[PATH_MAX];
+    if (!getenv("PTM_ROOT") || !getenv("PTM_ID") || !getcwd(root,sizeof root) ||
+        snprintf(dir,sizeof dir,"%s/attempts/%s",getenv("PTM_ROOT"),getenv("PTM_ID"))>=PATH_MAX ||
+        !SAME(root, dir) || snprintf(project,sizeof project,"%s/project",dir)>=PATH_MAX ||
+        snprintf(pack_file,sizeof pack_file,"%s/PlumRTS.pck",dir)>=PATH_MAX ||
+        snprintf(output,sizeof output,"--out=%s/%s",dir,SAME(point,"C-tests")?"tests.xml":"raw")>=PATH_MAX)
+        return false;
+    const char *test[] = {"--headless","--test",PTM_METAL_FILTER,"--reporters=xml",output,
+                          "--no-colors",NULL};
+    const char *cold[] = {"--headless","--path",project,"--import",NULL};
+    const char *verbose[] = {"--headless","--verbose","--path",project,"--import",NULL};
+    const char *export_args[] = {"--headless","--path",project,"--export-pack","macOS",pack_file,NULL};
+    if (SAME(point,"C-tests"))
+        return equal_args(argc,argv,test);
+    if (SAME(point,"cold"))
+        return equal_args(argc,argv,cold);
+    if (SAME(point,"warm") || SAME(point,"repeat"))
+        return equal_args(argc,argv,verbose);
+    if (SAME(point,"C-export"))
+        return equal_args(argc,argv,export_args);
+    bool free_run = strstr(point,"free") != NULL;
+    const char *expected[24] = {"--rendering-method","mobile","--rendering-driver","metal",
+                               "--audio-driver","Dummy","--screen","0","--windowed","--resolution",
+                               "1280x800"};
+    int i=11;
+    if (free_run)
+        expected[i++]="--disable-vsync";
+    expected[i++]="--max-fps";
+    expected[i++]=free_run?"0":"60";
+    expected[i++]="--";
+    expected[i++]=output;
+    expected[i++]=free_run?"--mode=free":"--mode=pace";
+    expected[i++]=SAME(point,"C-service")?"--kind=service":
+                  !strncmp(point,"smoke-",6)?"--kind=smoke":"--kind=measure";
+    return equal_args(argc,argv,expected);
+}
+
+static int bundle_visual(const char *point) {
+    char raw[PATH_MAX], path[PATH_MAX], file[PATH_MAX], digest[65];
+    uint32_t cap=sizeof raw;
+    NEED(!_NSGetExecutablePath(raw,&cap) && realpath(raw,path));
+    const char *suffix="/Contents/MacOS/PlumRTS";
+    size_t n=strlen(path), size=strlen(suffix);
+    NEED(n>size && SAME(path+n-size,suffix));
+    path[n-size]=0;
+    NEED(snprintf(file,sizeof file,"%s/Contents/Resources/PlumRTS.pck",path)<PATH_MAX &&
+         ptm_hash(file,digest) && write_text("raw/fixture-pack.sha256",digest));
+    NEED(snprintf(file,sizeof file,"%s/Contents/Frameworks/libplum_clock.dylib",path)<PATH_MAX);
+    void *library=dlopen(file,RTLD_NOW|RTLD_LOCAL);
+    NEED(library);
+    int (*clock_value)(void)=(int (*)(void))dlsym(library,"ptm_synthetic_clock");
+    int result = clock_value && clock_value()==314 ? visual(point) : 70;
+    if (dlclose(library))
+        return 70;
+    return result;
+}
+
+#ifdef PTM_METAL_UNIT
+// Pure parser tests generate XML, PCK and frames in-process without launching
+// anything. The shipped fixture always verifies its complete command line.
+int ptm_emit_unit(const char *point) {
+    NEED(environment());
+    if (SAME(point, "C-tests"))
+        return unit_xml();
+    if (SAME(point,"C-export"))
+        return pack();
+    return visual(point);
+}
+#endif
 int ptm_metal_fixture(int argc, char **argv) {
     const char *point = getenv("PTM_POINT");
     NEED(point && *point && getenv("PTM_METAL_FIXTURE") && SAME(getenv("PTM_METAL_FIXTURE"), "1") &&
-         argc >= 3 && environment());
-    if (SAME(point, "C-tests")) {
-        NEED(argc == 7 && SAME(argv[3], PTM_METAL_FILTER));
+         arguments(point,argc,argv) && environment());
+    if (SAME(point, "C-tests"))
         return unit_xml();
-    }
     if (SAME(point, "cold") || SAME(point, "warm") || SAME(point, "repeat"))
         return import(point);
     if (SAME(point, "C-export"))
         return pack();
-    return visual(point);
+    return bundle_visual(point);
 }

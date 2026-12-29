@@ -1,3 +1,4 @@
+#include "assembly.h"
 #include "pairs.h"
 #include "ptm.h"
 #include "vault.h"
@@ -17,13 +18,18 @@ static void open_run(const char *dir, int exporting) {
         sqlite3_busy_timeout(db, 4000);
     } else
         ptm_db("ledger.sqlite");
-    if (!ptm_int("select count(*) from control where protocol in (1,2)"))
+    if (!ptm_int("select count(*) from control where protocol in (1,2,3)"))
         ptm_die("不支持的接口");
     legacy = ptm_int("select protocol=1 from control");
     if (legacy && !exporting)
         ptm_die("旧版账本仅支持只读导出，请用原版本管理");
     simulated = ptm_int("select body->>'adapter' in ('fixture','replay','metal_fixture') from plan");
     metal_plan = ptm_int("select body->>'adapter' in ('godot_metal_ac_v1','metal_fixture') from plan");
+    if (metal_plan && !exporting &&
+        !ptm_int("select protocol=3 and body->>'$.profile.revision'='r10-ptm-2' and "
+                 "body->>'$.profile.release_pack'='bundle_resources_v1' and build=%Q "
+                 "from control,plan", PTM_BUILD))
+        ptm_die("旧版 Metal 账本或不同构建仅支持只读导出");
 }
 static void create_run(const char *dir, const char *data, const char *parent) {
     CHECK(*dir == '/' && !mkdir(dir, 0700) && !chdir(dir) && getcwd(home, sizeof home));
@@ -55,10 +61,16 @@ static void create_run(const char *dir, const char *data, const char *parent) {
             "create index lookup on attempts(point,reason);",
             uuid, PTM_BUILD, digest, session);
     ptm_pairs_init();
+    if (metal_plan)
+        ptm_assembly_schema();
     ptm_event(0, "freeze", digest);
     if (simulated) {
-        const char *names[] = {"PTM_FAULT", "PTM_ROLE_FAULT", "PTM_VERIFY_WINDOW", "PTM_METAL_FAULT"};
-        for (int i = 0; i < 4; i++) {
+        const char *names[] = {"PTM_FAULT", "PTM_ROLE_FAULT", "PTM_VERIFY_WINDOW", "PTM_METAL_FAULT",
+#ifdef PTM_ASSEMBLY_TEST
+                               "PTM_M31_FAULT",
+#endif
+                               NULL};
+        for (int i = 0; names[i]; i++) {
             const char *value = getenv(names[i]);
             if (value && strlen(value) < 96 &&
                 strspn(value, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_:-.") ==
@@ -349,9 +361,13 @@ int main(int argc, char **argv) {
         printf("已校验 %lld 项 · %s\n", ptm_int("select count(*) from steps"),
                simulated ? "隔离夹具" : "本机原生程序");
         int live = SAME(action, "start-live");
+#ifdef PTM_ASSEMBLY_TEST
+        if (live || !simulated)
+            ptm_die("隔离测试程序不得接管现场");
+#endif
         if (live) {
-            if (!metal_plan || simulated || argc != 4 || !isatty(STDIN_FILENO) ||
-                !isatty(STDOUT_FILENO))
+            if (argc != 4 || !ptm_entry_allowed(metal_plan, simulated, 1,
+                    isatty(STDIN_FILENO) && isatty(STDOUT_FILENO), 0))
                 ptm_die("需真实绑定和操作员在本机交互确认");
             char container[PATH_MAX], actual[PATH_MAX];
             strlcpy(container, argv[3], sizeof container);
@@ -380,13 +396,13 @@ int main(int argc, char **argv) {
                 ptm_die("未确认");
             size_t length = 0;
             char *confirmed = ptm_read(argv[2], 1048576, &length);
-            if (!confirmed || length != n || memcmp(confirmed, data, n))
+            if (!ptm_same_confirmation(expected, response, data, n, confirmed, length))
                 ptm_die("预览后计划已改变");
             free(confirmed);
         }
         sqlite3_close(db);
         if (live || SAME(action, "start")) {
-            if (metal_plan && !simulated && !live)
+            if (!live && !ptm_entry_allowed(metal_plan, simulated, 0, 0, 0))
                 ptm_die("普通启动不允许真实场次");
             CHECK(argc == 4 || argc == 5);
             create_run(argv[3], data, argc == 5 ? argv[4] : NULL);
@@ -396,6 +412,10 @@ int main(int argc, char **argv) {
         return 0;
     }
     open_run(argv[2], SAME(action, "export"));
+#ifdef PTM_ASSEMBLY_TEST
+    if (!simulated)
+        ptm_die("隔离测试程序不得接管现场");
+#endif
     if (SAME(action, "resume") || SAME(action, "executor") || SAME(action, "host") ||
         SAME(action, "service"))
         validate_run();
@@ -404,7 +424,7 @@ int main(int argc, char **argv) {
         !ptm_live_valid())
         ptm_die("未处于当前获准后台会话");
     if (SAME(action, "resume")) {
-        if (metal_plan && !simulated)
+        if (!ptm_entry_allowed(metal_plan, simulated, 0, 0, 1))
             ptm_die("实际场次不可沿用上次批准重新启动后台");
         sqlite3_close(db);
         detached(self, home);

@@ -17,4 +17,8 @@ int ptm_watch_window(const char *root, int id, int fixture, long long draw_ns, c
 int ptm_watch_clock(const char *root, int id, int fixture, const char *clock_path, char *why,
                     size_t cap);
 
+// Redacted projection of a complete window stream. Caller frees the result.
+// It contains a clock match status only, never the raw device or file number.
+char *ptm_public_windows(const char *root, int id, long long dev, long long ino, size_t *count);
+
 #endif

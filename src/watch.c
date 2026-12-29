@@ -231,6 +231,49 @@ static int decode(const char *line, const ptm_instance *id, ptm_observation *r) 
     return 0;
 }
 
+char *ptm_public_windows(const char *root, int id, long long dev, long long ino, size_t *count) {
+    char path[PATH_MAX], line[640], *data = NULL;
+    if (snprintf(path, sizeof path, "%s/watch/windows/%d.jsonl", root, id) >= PATH_MAX)
+        return NULL;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0)
+        return NULL;
+    FILE *f = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_nlink==1 &&
+              st.st_size <= 32*1024*1024 ? fdopen(fd,"r") : NULL;
+    if (!f) {
+        close(fd);
+        return NULL;
+    }
+    FILE *out = open_memstream(&data, count);
+    bool ok = out != NULL;
+    while (ok && fgets(line,sizeof line,f)) {
+        char *tail = strstr(line,",\"clock_dev\":");
+        unsigned long long d=0, n=0;
+        int used=0;
+        if (!tail || sscanf(tail,",\"clock_dev\":%llu,\"clock_ino\":%llu}%n",&d,&n,&used)!=2 ||
+            !used || strcmp(tail+used,"\n") || strspn(line,"0123456789abcdefghijklmnopqrstuvwxyz_"
+                                                            "{}\":,-") != (size_t)(tail-line+used)) {
+            ok=false;
+            break;
+        }
+        int status = !n && !d ? 0 : d==(unsigned long long)dev && n==(unsigned long long)ino &&
+                                    dev && ino ? 1 : -1;
+        *tail=0;
+        ok=fprintf(out,"%s,\"clock_match\":%d}\n",line,status)>0;
+    }
+    if (ferror(f))
+        ok=false;
+    if (fclose(f))
+        ok=false;
+    if (out && fclose(out))
+        ok=false;
+    if (ok)
+        return data;
+    free(data);
+    return NULL;
+}
+
 int ptm_verify_windows(const char *root, const ptm_instance *id, long long draw, const char *clock_path,
                        char *why, size_t cap) {
     char path[PATH_MAX], line[640];
@@ -238,7 +281,8 @@ int ptm_verify_windows(const char *root, const ptm_instance *id, long long draw,
         return answer(1, "window.path", why, cap);
     bool clock_only = clock_path != NULL;
     struct stat extension = {0};
-    if (clock_only && !id->fixture) {
+    bool synthetic_clock = clock_only && id->fixture && !strcmp(clock_path, "fixture");
+    if (clock_only && !synthetic_clock) {
         char real[PATH_MAX];
         if (!realpath(clock_path, real) || strcmp(real, clock_path) || lstat(real, &extension) ||
             !S_ISREG(extension.st_mode) || extension.st_nlink != 1)
@@ -270,9 +314,9 @@ int ptm_verify_windows(const char *root, const ptm_instance *id, long long draw,
             break;
         }
         if (r.clock_inode && r.clock_device) {
-            if (id->fixture ? (r.clock_device != 1 || r.clock_inode != 1)
-                            : (clock_only && ((uint32_t)extension.st_dev != r.clock_device ||
-                                              extension.st_ino != r.clock_inode))) {
+            if (clock_only && (synthetic_clock ? (r.clock_device != 1 || r.clock_inode != 1)
+                                               : ((uint32_t)extension.st_dev != r.clock_device ||
+                                                  extension.st_ino != r.clock_inode))) {
                 error = "clock.mismatch";
                 break;
             }

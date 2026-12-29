@@ -1,3 +1,4 @@
+#include "assembly.h"
 #include "metal.h"
 #include "ptm.h"
 #include "watch.h"
@@ -25,19 +26,29 @@ static void start_attempt(int id) {
     int stall = ptm_int("select spec->>'stall_ms' from steps where id=%Q", point);
     int timeout = ptm_int("select spec->>'timeout_ms' from steps where id=%Q", point);
     int error = EINVAL;
-    if (!ptm_hash("plan.json", digest) || !ptm_int("select hash=%Q from control", digest) ||
-        !ptm_image(ptm_text("select spec->>'image' from steps where id=%Q", point),
-                   ptm_text("select sha from steps where id=%Q", point), path) ||
+    int role = metal_plan ? ptm_metal_role(point) : 0;
+    ptm_assembly a;
+    const ptm_runtime *runtime = NULL;
+    if (role < 0 || !ptm_hash("plan.json", digest) || !ptm_int("select hash=%Q from control", digest) ||
+        (!role && !ptm_image(ptm_text("select spec->>'image' from steps where id=%Q", point),
+                             ptm_text("select sha from steps where id=%Q", point), path)) ||
         mkdir(dir, 0700))
         goto failed;
     char why[4096] = {0};
     if (metal_plan) {
         if (!ptm_live_valid() || !ptm_budget_available(point) ||
             ptm_metal_prepare(home, id, simulated, why, sizeof why)) {
-            ptm_event(id, "prepare-failed", simulated ? why : "input or budget unavailable");
+            ptm_event(id, "prepare-failed", simulated ? why :
+                      (role ? "release binding, preparation or budget unavailable" :
+                              "input or budget unavailable"));
             goto failed;
         }
-        if (!simulated) {
+        if (role) {
+            if (!ptm_assembly_read(db, home, simulated, &a))
+                goto failed;
+            runtime = &a.side[role - 1];
+            strlcpy(path, runtime->path, sizeof path);
+        } else if (!simulated) {
             char actual[PATH_MAX];
             if (ptm_metal_path(home, id, path, actual) || !ptm_hash(actual, digest) ||
                 !ptm_int("select sha=%Q from steps where id=%Q", digest, point))
@@ -111,9 +122,12 @@ static void start_attempt(int id) {
         CHECK(!posix_spawn_file_actions_adddup2(&act, pair[1], i + 1));
     }
     pid_t pid;
+    int bad_binding = metal_plan &&
+                      (!ptm_metal_spec(db, point, simulated) ||
+                       (runtime && (!ptm_hash(path, digest) || !SAME(digest, runtime->launch_sha))));
     int held = metal_plan && (!ptm_live_valid() || !ptm_budget_available(point) ||
                               ptm_watch_ready(home, simulated, why, sizeof why));
-    error = held ? EAGAIN : posix_spawn(&pid, path, &act, &attr, args, env);
+    error = bad_binding ? EINVAL : held ? EAGAIN : posix_spawn(&pid, path, &act, &attr, args, env);
     for (int i = 0; i < 2; i++)
         close(write_ends[i]);
     for (int i = 0; i < count; i++)
@@ -138,17 +152,47 @@ static void start_attempt(int id) {
     suspended = pid;
     i64 birth = ptm_birth(pid);
     char loaded[PROC_PIDPATHINFO_MAXSIZE], loaded_hash[65] = {0};
-    int identity = proc_pidpath(pid, loaded, sizeof loaded) > 0 && SAME(path, loaded) &&
-                   ptm_hash(loaded, loaded_hash) &&
-                   ptm_int("select sha=%Q from steps where id=%Q", loaded_hash, point);
+    struct proc_bsdinfo info = {0};
+    const char *expected_path = path, *expected_sha = runtime ? runtime->launch_sha : "";
+    i64 expected_birth = birth;
+    unsigned expected_parent = (unsigned)getpid();
+#ifdef PTM_ASSEMBLY_TEST
+    if (runtime && ptm_test_hook("PTM_M31_FAULT", id, fault, sizeof fault)) {
+        if (SAME(fault, "wrong-path"))
+            expected_path = runtime->source;
+        if (SAME(fault, "wrong-image"))
+            expected_sha = runtime->source_sha;
+        if (SAME(fault, "wrong-birth"))
+            expected_birth++;
+        if (SAME(fault, "wrong-parent"))
+            expected_parent++;
+    }
+#endif
+    int identity = proc_pidpath(pid, loaded, sizeof loaded) > 0 && ptm_hash(loaded, loaded_hash) &&
+                   SAME(expected_path, loaded) && birth > 0 && ptm_birth(pid) == expected_birth &&
+                   proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof info) == sizeof info &&
+                   info.pbi_ppid == expected_parent &&
+                   (runtime ? SAME(loaded_hash, expected_sha) &&
+                                  ptm_int("select sha=%Q from steps where id=%Q", runtime->source_sha, point)
+                            : ptm_int("select sha=%Q from steps where id=%Q", loaded_hash, point));
+    if (identity && runtime) {
+        ptm_assembly current;
+        identity = ptm_assembly_read(db, home, simulated, &current) && SAME(current.sha, a.sha) &&
+                   SAME(current.private_sha, a.private_sha) && ptm_metal_spec(db, point, simulated);
+    }
     ptm_sql("begin immediate;update attempts set phase='live',pid=%d,birth=%lld,parent=%d,image_sha=%Q "
             "where id=%d",
             pid, birth, getpid(), loaded_hash, id);
+    if (runtime)
+        ptm_sql("insert into runtime_bindings values(%d,'%c',%Q,%Q,%Q,%Q,%d,%Q,%Q,%lld,%lld)",
+                id, runtime->role, runtime->source_sha, runtime->launch_sha, runtime->clock_sha,
+                a.origin.pack, a.origin.attempt, a.sha, arg_hash, runtime->clock_dev,
+                runtime->clock_inode);
     ptm_event(id, "launch",
               ptm_text("select "
                        "json_object('pid',%d,'birth_us',%lld,'parent',%d,'sha',%Q,'argv_sha256',%Q,'"
-                       "confirmed',%d) from steps where id=%Q",
-                       pid, birth, getpid(), loaded_hash, arg_hash, identity, point));
+                       "confirmed',%d,'assembly_sha256',%Q) from steps where id=%Q",
+                       pid, birth, getpid(), loaded_hash, arg_hash, identity, runtime ? a.sha : NULL, point));
     ptm_sql("commit");
     // This direct child is suspended and has not been reaped. A PID alone
     // is never accepted as authority to signal an adopted process.
@@ -164,7 +208,8 @@ static void start_attempt(int id) {
         cause = "paused";
     if (!identity)
         cause = "image.mismatch";
-    if (!ptm_live_valid() || (metal_plan && ptm_watch_ready(home, simulated, why, sizeof why)))
+    if (!ptm_live_valid() || (metal_plan && (!ptm_budget_available(point) ||
+                                             ptm_watch_ready(home, simulated, why, sizeof why))))
         cause = "protection";
     CHECK(ptm_owns(pid, birth, session) && !kill(pid, *cause ? SIGKILL : SIGCONT));
     suspended = 0;

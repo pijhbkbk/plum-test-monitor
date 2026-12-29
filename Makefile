@@ -17,7 +17,7 @@ export CLANG_MODULE_CACHE_PATH := $(OUT)/modules
 XML := -I$(shell xcrun --sdk macosx --show-sdk-path)/usr/include/libxml2
 METAL_LIBS := -lxml2 -framework CoreFoundation -framework Security -framework CoreGraphics -framework ImageIO
 WATCH := src/watch_worker.c src/watch_bridge.m src/watch.c src/adapter.c -framework AppKit -framework CoreGraphics -framework CoreFoundation -framework IOKit -lsqlite3
-CORE := src/metal.c src/score.c src/pairs.c src/watch.c src/vault.c src/common.c src/plan.c src/main.c src/host.c src/executor.c src/streams.c src/adapter.c
+CORE := src/bundle.c src/assembly.c src/metal.c src/score.c src/pairs.c src/watch.c src/vault.c src/common.c src/plan.c src/main.c src/host.c src/executor.c src/streams.c src/adapter.c
 EXPORT := src/export.c
 METRICS := src/metrics.c src/metrics_bridge.m -framework AppKit -framework CoreGraphics -framework IOKit -framework CoreFoundation
 .PHONY: debug release helpers package verify test test-integration test-replay
@@ -27,8 +27,10 @@ debug:
 	@$(MAKE) MODE=Debug package
 helpers:
 	@mkdir -p "$(BIN)" "$(TMPDIR)" "$(APP)/Contents/Resources/plans"
-	$(CC) $(FLAGS) $(XML) $(CORE) $(EXPORT) $(METAL_LIBS) -lsqlite3 -lz -o "$(BIN)/ptm"
 	$(CC) $(FLAGS) $(XML) tests/fixture.c tests/metal_fixture.c tests/score_fixture.c src/score.c tests/metrics_load.c src/common.c src/adapter.c $(METAL_LIBS) -lz -lsqlite3 -o "$(BIN)/ptm-fixture"
+	$(CC) $(FLAGS) -dynamiclib -install_name @rpath/libplum_clock.dylib tests/clock_fixture.c -o "$(B)/libplum_clock.dylib"
+	python3 -IB tests/fixture_apps.py "$(B)"
+	$(CC) $(FLAGS) $(XML) -DPTM_FIXTURE_PINS -I"$(B)" $(CORE) $(EXPORT) $(METAL_LIBS) -lsqlite3 -lz -o "$(BIN)/ptm"
 	$(CC) $(FLAGS) -fobjc-arc $(METRICS) -o "$(BIN)/ptm-sampler"
 	$(CC) $(FLAGS) -fobjc-arc $(WATCH) -o "$(BIN)/ptm-watch"
 package: helpers
@@ -57,7 +59,7 @@ test:
 	$(CC) $(FLAGS) -fobjc-arc -DPTM_WATCH_TEST tests/watch_test.c $(WATCH) -o "$(B)/watch-test"
 	"$(B)/watch-test" "$(RESULT)" > "$(RESULT)/watch.log"
 	python3 -IB tools/score_audit.py --unit "$(RESULT)/score" > "$(RESULT)/score-audit.json"
-	$(CC) $(FLAGS) $(XML) tests/metal_test.c tests/metal_fixture.c tests/score_fixture.c src/common.c src/adapter.c src/watch.c src/score.c $(METAL_LIBS) -lz -lsqlite3 -o "$(B)/metal-test"
+	$(CC) $(FLAGS) $(XML) -DPTM_METAL_UNIT tests/metal_test.c src/assembly.c src/bundle.c tests/metal_fixture.c tests/score_fixture.c src/common.c src/adapter.c src/watch.c src/score.c $(METAL_LIBS) -lz -lsqlite3 -o "$(B)/metal-test"
 	"$(B)/metal-test" "$(CURDIR)/plans" "$(RESULT)/metal-unit" > "$(RESULT)/metal.log"
 	@for f in core metrics protocol vault score watch metal; do tail -1 "$(RESULT)/$$f.log"; done
 test-integration:
@@ -72,7 +74,7 @@ test-load:
 .PHONY: regression test-load diagnostics
 regression:
 	@$(MAKE) MODE=Debug package verify test
-	@$(MAKE) MODE=Release package verify test test-integration test-replay test-m3 test-load
+	@$(MAKE) MODE=Release package verify test test-integration test-replay test-m3 test-m31 test-load
 	python3 -IB tools/verify_run.py "$(OUT)/checks-Release" > "$(OUT)/recomputed.json"
 diagnostics:
 	@set -e; for tool in address undefined thread; do \
@@ -87,3 +89,16 @@ test-pairs:
 test-m3: test-pairs
 	python3 -IB tests/m3.py "$(APP)" "$(RESULT)/m3"
 	python3 -IB tools/m3_audit.py "$(RESULT)" > "$(RESULT)/m3-recomputed.json"
+
+.PHONY: test-m31 lab-m31
+# Standalone, fixture-only runner. Never copy it into the product.
+LAB := $(RESULT)/lab/Contents
+lab-m31:
+	@mkdir -p "$(LAB)/MacOS" "$(TMPDIR)"
+	cp -R "$(APP)/Contents/Helpers" "$(LAB)/"
+	cp "$(BIN)/ptm-fixture" "$(BIN)/ptm-watch" "$(BIN)/ptm-sampler" "$(LAB)/MacOS/"
+	$(CC) $(FLAGS) $(XML) -DPTM_ASSEMBLY_TEST -DPTM_FIXTURE_PINS -I"$(B)" $(CORE) $(EXPORT) $(METAL_LIBS) -lsqlite3 -lz -o "$(LAB)/MacOS/ptm"
+	codesign -f -s - --timestamp=none "$(LAB)/MacOS/ptm"
+	$(CC) $(FLAGS) -I"$(B)" -DPTM_FIXTURE_PINS tests/bundle_test.c src/bundle.c src/common.c $(METAL_LIBS) -lsqlite3 -o "$(RESULT)/bundle-test"
+test-m31: lab-m31
+	python3 -IB tests/m31.py "$(APP)" "$(RESULT)/lab" "$(RESULT)/m31"

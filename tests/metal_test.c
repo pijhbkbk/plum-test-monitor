@@ -87,9 +87,8 @@ static int exercise(const char *root, const char *dir, const char *point, const 
     }
     if (!store_file("project/.godot", "extension_list.cfg", "res://plum_clock.gdextension\n"))
         exit(2);
-    char *args[] = {"ptm-fixture",     "--headless",      "--test",      PTM_METAL_FILTER,
-                    "--reporters=xml", "--out=tests.xml", "--no-colors", NULL};
-    return ptm_metal_fixture(7, args);
+    extern int ptm_emit_unit(const char *);
+    return ptm_emit_unit(point);
 }
 static void files(const char *root) {
     EXPECT("positive XML", exercise(root, "xml", "C-tests", "") == 0 &&
@@ -138,6 +137,16 @@ static void files(const char *root) {
     EXPECT("scene properties",
            run && field(c.sql, run, "$.start_config", config_text, sizeof config_text) &&
                config(&c, config_text));
+    const char *suffix = strstr(config_text, "[640,400]");
+    EXPECT("integer fixture points", suffix);
+    char serialized[4096];
+    const char *points[] = {"[640.0,400.0]", "[640.1,400.0]", "[640,399]", "[640,400,0]",
+                            "[640.00000000000001,400.0]", "[\"640\",400]"};
+    for (size_t i = 0; i < COUNT(points); ++i) {
+        snprintf(serialized, sizeof serialized, "%.*s%s%s", (int)(suffix-config_text),
+                 config_text, points[i], suffix+9);
+        EXPECT("Godot float syntax only at exact dimensions", config(&c,serialized) == (i == 0));
+    }
     EXPECT("smoke images", !shots(&c, dir, run));
     char *focused = strstr(config_text, "\"focused\":true");
     EXPECT("focus property", focused);

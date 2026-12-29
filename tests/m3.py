@@ -216,7 +216,21 @@ class Lab:
             require(len(a)==(34 if key=='shape' else 35) and sum(int(x['eligible']) for x in a[10:])==24,'arm totals')
             require(sum(row['kind']=='metal-seal' for row in e)==34,'seal count')
             require(all(not (r/'attempts'/x['id']/'receipt').exists() for x in a),'generic receipt')
-            require(all(x['image_sha']==self.pin['ptm-fixture'] for x in a),'target pin')
+            # The first five launch the fixture directly. Each visual step must
+            # launch the exact signed derivative of its own pinned source.
+            bound=read(r/'assembly/manifest.json')
+            require(all(x['image_sha']==self.pin['ptm-fixture'] for x in a[:5]),'editor fixture pin')
+            for row in a[5:]:
+                side='C' if row['point']=='C-service' else row['side']
+                source=self.bin.parent/'Helpers'/f'PTM-{side}.app/Contents/MacOS/PlumRTS'
+                target=r/'assembly'/side/'PlumRTS.app/Contents/MacOS/PlumRTS'
+                require(bound[side]['source_image_sha256']==hashlib.sha256(source.read_bytes()).hexdigest()
+                        and row['image_sha']==bound[side]['launch_image_sha256']
+                        ==hashlib.sha256(target.read_bytes()).hexdigest()
+                        and bound[side]['source_image_sha256']!=row['image_sha'],'signed target pin')
+                if row['arm_ok']=='1':
+                    require((r/'attempts'/row['id']/'raw/fixture-pack.sha256').read_text()==bound['pck_sha256'],
+                            'fixture opened different package')
             require(all((r/'attempts'/x['id']/name).is_dir() for x in a
                         for name in ('home','tmp','cache','config','data','runtime','state')),'isolated directories')
             root=self.root/key

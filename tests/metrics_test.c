@@ -14,6 +14,8 @@ static int checks;
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"PTM-30 failed at %d: %s\n",__LINE__,#x); return 1; } ++checks; } while(0)
 
 int main(void) {
+    extern int ptm_metric_missing_test(void);
+    CHECK(!ptm_metric_missing_test());
     const ptm_counters first = {.pid=99,.birth_us=500,.raw_birth=889,.mono_ns=800000000,
         .awake_ns=700000000,.user_ns=100,.system_ns=50,.read_bytes=55,.written_bytes=23,.wakes=5};
     const ptm_counters next = {.pid=99,.birth_us=500,.raw_birth=889,.mono_ns=1300000000,

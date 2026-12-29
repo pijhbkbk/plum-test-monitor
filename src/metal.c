@@ -1,4 +1,5 @@
 #include "metal.h"
+#include "assembly.h"
 #include "ptm.h"
 #include "score.h"
 #include "watch.h"
@@ -129,6 +130,8 @@ typedef struct {
     int fixture, id, n, pid, raw;
     char root[PATH_MAX], dir[PATH_MAX], point[64], run[64], image[PATH_MAX];
     i64 birth, end, started, reaped;
+    ptm_assembly assembly;
+    const ptm_runtime *runtime;
     char *why;
     size_t cap;
 } context;
@@ -244,8 +247,17 @@ static int image_index(int n, const char *point) {
         return 0;
     return n == 9 || point[strlen(point) - 1] == 'C' ? 2 : 1;
 }
+int ptm_metal_role(const char *point) {
+    return point ? image_index(index_of(point), point) : -1;
+}
+const char *ptm_metal_pin(int role) {
+    return role >= 0 && role <= 2 ? binaries[role] : "";
+}
+const char *ptm_clock_pin(void) { return resources[3][1]; }
+
 static int limits(int n) { return n < 5 ? 180 : n < 10 ? 95 : n < 22 ? 210 : 300; }
-static bool shape(sqlite3 *db, const char *spec, int i, bool fixture, char *image, char *pin) {
+static bool shape(sqlite3 *db, const char *spec, int i, bool fixture, char *image, char *pin,
+                  int *first_diff) {
     char name[64], previous[64] = "", unit[32] = "point", dep[128] = "[]", args[768];
     name_at(i, name);
     if (i)
@@ -269,13 +281,25 @@ static bool shape(sqlite3 *db, const char *spec, int i, bool fixture, char *imag
                  i == 4 ? "\"--export-pack\",\"macOS\",\"{attempt}/PlumRTS.pck\"" : "\"--import\"");
     else
         snprintf(args, sizeof args,
-                 "[\"--main-pack\",\"{attempt}/"
-                 "PlumRTS.pck\",\"--rendering-method\",\"mobile\",\"--rendering-driver\",\"metal\",\"--"
+                 "[\"--rendering-method\",\"mobile\",\"--rendering-driver\",\"metal\",\"--"
                  "audio-driver\",\"Dummy\",\"--screen\",\"0\",\"--windowed\",\"--resolution\","
                  "\"1280x800\",%s,\"--\",\"--out={attempt}/raw\",\"--mode=%s\",\"--kind=%s\"]",
                  SAME(mode(i), "pace") ? "\"--max-fps\",\"60\""
                                        : "\"--disable-vsync\",\"--max-fps\",\"0\"",
                  mode(i), kind(i));
+    // Report one-based positions excluding argv[0], including a missing last element.
+    *first_diff = 0;
+    char *cmp = sqlite3_mprintf(
+        "with want as (select key,value from json_each(%Q)), "
+        "got as (select key,value,type from json_each(?1,'$.args')) "
+        "select coalesce(min(coalesce(w.key,g.key))+1,0) from want w full outer join got g "
+        "on w.key=g.key where w.value is not g.value or g.type!='text'", args);
+    char bad[32];
+    bool compared = cmp && load(db, cmp, spec, bad, sizeof bad);
+    sqlite3_free(cmp);
+    if (!compared)
+        return false;
+    *first_diff = atoi(bad);
     bool visual = i >= 5 && i != 9;
     char side[2] = {visual ? name[strlen(name) - 1] : 0, 0};
     char *expr = sqlite3_mprintf(
@@ -283,10 +307,12 @@ static bool shape(sqlite3 *db, const char *spec, int i, bool fixture, char *imag
         "?1->>'timeout_ms'=%d and ?1->>'input'=%Q and ?1->>'success'='metal' and ?1->>'cwd'='attempt' "
         "and ?1->'args'=%Q and ?1->'depends'=%Q and coalesce(?1->>'side','')=%Q and "
         "coalesce(?1->>'mode','')=%Q and json_type(?1,'$.after_attempts') is null and "
-        "json_type(?1,'$.stall_ms') is null",
+        "json_type(?1,'$.stall_ms') is null and json_type(?1,'$.timeout_ms')='integer' and "
+        "(select count(*) from json_each(?1))=%d and "
+        "(json_type(?1,'$.side') is not null)=%d and (json_type(?1,'$.mode') is not null)=%d",
         name, name, unit, limits(i) * 1000, fixture ? "isolated-v1" : "registered-metal-v1", args, dep,
-        side, visual ? mode(i) : "");
-    bool ok = expr && condition(db, spec, expr);
+        side, visual ? mode(i) : "", 11 + !fixture + 2 * visual, visual, visual);
+    bool ok = !*first_diff && expr && condition(db, spec, expr);
     sqlite3_free(expr);
     if (!field(db, spec, "$.image", image, PATH_MAX))
         return false;
@@ -294,6 +320,19 @@ static bool shape(sqlite3 *db, const char *spec, int i, bool fixture, char *imag
         return ok && SAME(image, "fixture");
     return ok && field(db, spec, "$.sha256", pin, 65);
 }
+bool ptm_metal_spec(sqlite3 *sql, const char *point, int fixture) {
+    int n = index_of(point), first;
+    if (n < 0)
+        return false;
+    char q[512], spec[8192], path[PATH_MAX], pin[65] = "";
+    snprintf(q, sizeof q, "select spec from steps,plan where ord=%d and id='%s' and "
+             "spec=json_extract(body,'$.steps[%d]') and body->>'$.profile.revision'='r10-ptm-2' "
+             "and body->>'$.profile.release_pack'='bundle_resources_v1'", n + 1, point, n);
+    return load(sql, q, NULL, spec, sizeof spec) &&
+           shape(sql, spec, n, fixture, path, pin, &first) &&
+           (fixture || SAME(pin, binaries[image_index(n, point)]));
+}
+
 static bool release_paths(const char *image, char *clock) {
     const char *suffix = "/MacOS/PlumRTS";
     size_t n = strlen(image), m = strlen(suffix);
@@ -355,7 +394,11 @@ int ptm_metal_plan(const char *data, int fixture, char *why, size_t cap) {
             "?1->>'version'=1 and json_array_length(?1,'$.steps')=34 and "
             "json_type(?1,'$.allow_missing_pairs')='true' and json_type(?1,'$.live_score') is null and "
             "json_type(?1,'$.profile.live_score') is null and json_type(?1,'$.profile.source') is null "
-            "and ?1->>'$.profile.revision'='r10-ptm-1' and ?1->>'$.profile.seed'=20261226 and "
+            "and ?1->>'$.profile.revision'='r10-ptm-2' and ?1->>'$.profile.seed'=20261226 and "
+            "?1->>'$.profile.release_pack'='bundle_resources_v1' and "
+            "(select count(*) from json_each(?1,'$.profile'))=18 and not exists("
+            "select 1 from json_each(?1,'$.profile') where key not in "
+            "('revision','renderer','driver','audio','release_pack') and type!='integer') and "
             "?1->>'$.profile.units'=4096 and ?1->>'$.profile.bars'=4096 and ?1->>'$.profile.uploads'=4 "
             "and ?1->>'$.profile.visible'=8192 and ?1->>'$.profile.phases'=240 and "
             "?1->>'$.profile.renderer'='mobile' and ?1->>'$.profile.driver'='metal' and "
@@ -363,7 +406,16 @@ int ptm_metal_plan(const char *data, int fixture, char *why, size_t cap) {
             "?1->>'$.profile.pace_us'=120000000 and ?1->>'$.profile.free_intervals'=6000 and "
             "?1->>'$.profile.screen'=0 and ?1->>'$.profile.width'=1280 and ?1->>'$.profile.height'=800 "
             "and ?1->>'$.profile.refresh_hz'=60"))
-        ISSUE("场景协议、工作量、顺序或步骤数不符。");
+        ISSUE("需要 r10-ptm-2 / bundle_resources_v1，场景协议、工作量、顺序或步骤数不符。");
+    if (!condition(db, data,
+                   "not exists(select 1 from json_each(?1) where key not in "
+                   "('version','adapter','budget','steps','name','profile','allow_missing_pairs',"
+                   "'bindings','until_utc_s')) and json_type(?1,'$.version')='integer' and "
+                   "(select count(*) from json_each(?1,'$.budget'))=4 and not exists("
+                   "select 1 from json_each(?1,'$.budget') where type!='integer')") ||
+        !condition(db, data, fixture ? "json_type(?1,'$.bindings') is null"
+                                     : "(select count(*) from json_each(?1,'$.bindings'))=10"))
+        ISSUE("不支持的配置、绑定或预算字段。");
     if (!condition(db, data,
                    "?1->>'$.budget.total_s'=7200 and ?1->>'$.budget.preflight_s'=600 and "
                    "?1->>'$.budget.tail_s'=30 and ?1->>'$.budget.recovery_s'=60"))
@@ -378,15 +430,34 @@ int ptm_metal_plan(const char *data, int fixture, char *why, size_t cap) {
             break;
         }
         snprintf(key, sizeof key, "$.steps[%d]", i);
-        if (!field(db, data, key, spec, sizeof spec) || !shape(db, spec, i, fixture, path, pin)) {
-            ISSUE("阶段、参数数组、时限、依赖或镜像类型与冻结计划不符。");
-            break;
+        int mismatch = 0;
+        if (!field(db, data, key, spec, sizeof spec) ||
+            !shape(db, spec, i, fixture, path, pin, &mismatch)) {
+            char line[512];
+            const char *role = type == 0 ? "C Editor" : type == 1 ? "A Release" : "C Release";
+            if (mismatch && i >= 5)
+                snprintf(line, sizeof line,
+                         "%s %s · 参数 #%d 不兼容。Release 禁止 --main-pack 和 --path，"
+                         "请按 M3.1 模板使用本场包内资源并核对完整参数顺序。未启动。\n",
+                         role, name, mismatch);
+            else
+                snprintf(line, sizeof line, "%s %s · 阶段、参数、时限、依赖或角色不符，"
+                         "请恢复冻结模板。未启动。\n", role, name);
+            strlcat(why, line, cap);
+            errors++;
+            valid[type] = false;
+            continue;
         }
         if (!fixture) {
             if (!*image[type])
                 strlcpy(image[type], path, PATH_MAX);
-            if (!SAME(image[type], path) || !SAME(pin, binaries[type]))
+            if (!SAME(image[type], path) || !SAME(pin, binaries[type])) {
+                char line[256];
+                snprintf(line, sizeof line, "%s %s · 镜像身份未知，请绑定对应的已登记源。未启动。\n",
+                         type == 0 ? "C Editor" : type == 1 ? "A Release" : "C Release", name);
+                strlcat(why, line, cap);
                 valid[type] = false;
+            }
         }
     }
     if (!fixture) {
@@ -395,9 +466,12 @@ int ptm_metal_plan(const char *data, int fixture, char *why, size_t cap) {
                                         "C Release 的签名镜像或包内时钟未通过核对。\n"};
         char path[PATH_MAX];
         for (int t = 0; t < 3; t++) {
+            ptm_runtime app = {.role = t == 1 ? 'A' : 'C'};
+            strlcpy(app.source, image[t], sizeof app.source);
+            strlcpy(app.source_sha, binaries[t], sizeof app.source_sha);
             if (!valid[t] || !signed_code(image[t], MH_EXECUTE, binaries[t]) ||
                 (t && (!signed_release(image[t]) || !release_paths(image[t], path) ||
-                       !signed_code(path, MH_DYLIB, resources[3][1])))) {
+                       !signed_code(path, MH_DYLIB, resources[3][1]) || !ptm_check_source(0, &app)))) {
                 strlcat(why, errors_by_role[t], cap);
                 errors++;
             }
@@ -479,11 +553,23 @@ static bool open_instance(context *c, const char *root, int id, int fixture, cha
         strlcpy(c->image, (const char *)sqlite3_column_text(s, 9), sizeof c->image);
         ok = c->n >= 0 && strlen(c->run) == 36 &&
              SAME(adapter, fixture ? "metal_fixture" : "godot_metal_ac_v1") &&
-             (!c->pid || (sqlite3_column_int(s, 10) && sqlite3_column_int(s, 11))) &&
+             (!c->pid || ((c->n >= 5 || sqlite3_column_int(s, 10)) && sqlite3_column_int(s, 11))) &&
              sqlite3_column_int(s, 13) && join(path, root, "plan.json") &&
              pinned(path, (const char *)sqlite3_column_text(s, 12));
     }
     sqlite3_finalize(s);
+    if (ok)
+        ok = ptm_metal_spec(c->sql, c->point, fixture);
+    if (ok && c->n >= 5) {
+        int role = image_index(c->n, c->point);
+        ok = role > 0 && ptm_assembly_read(c->sql, root, fixture, &c->assembly) &&
+             (!c->pid || ptm_bound_launch(c->sql, id, &c->assembly));
+        if (ok) {
+            c->runtime = &c->assembly.side[role - 1];
+            strlcpy(c->image, c->runtime->path, sizeof c->image);
+        } else
+            snprintf(why, cap, "运行包、启动关联或导出证明失效");
+    }
     if (ok)
         *why = 0;
     return ok;
@@ -618,15 +704,14 @@ static bool prior(context *c, int n, char old[PATH_MAX], char asset[65]) {
     if (ok && n >= 1 && n <= 3)
         ok = field(c->sql, s, "$.project_sha256", record, 65) && project_tree(old, hash) &&
              SAME(hash, record) && join(path, old, PTM_METAL_CACHE) && pinned(path, asset);
-    if (ok && n == 4)
-        ok = join(path, old, "PlumRTS.pck") && pinned(path, asset);
     free(s);
     return ok;
 }
 
 int ptm_metal_path(const char *root, int id, const char *original, char path[PATH_MAX]) {
     char local[PATH_MAX];
-    if (snprintf(local, sizeof local, "%s/attempts/%d/tests/PlumEditor", root, id) >= PATH_MAX)
+    if (!pinned(original, binaries[0]) ||
+        snprintf(local, sizeof local, "%s/attempts/%d/tests/PlumEditor", root, id) >= PATH_MAX)
         return 2;
     if (access(local, F_OK) == 0) {
         if (!pinned(original, binaries[0]) || !signed_code(local, MH_EXECUTE, binaries[0]))
@@ -646,8 +731,8 @@ static int prepare(context *c) {
         REQUIRE(bound(c, "output", p) && !strncmp(c->root, p, strlen(p)) && c->root[strlen(p)] == '/',
                 "试验路径不在冻结输出目录内");
         int role = image_index(c->n, c->point);
-        REQUIRE(role >= 0 && signed_code(c->image, MH_EXECUTE, binaries[role]) &&
-                    (c->n < 5 || signed_release(c->image)),
+        REQUIRE(role == 0 ? signed_code(c->image, MH_EXECUTE, binaries[0])
+                          : (role > 0 && c->runtime && signed_release(c->image)),
                 "启动镜像签名或内容不符");
     }
     if (c->n == 0) {
@@ -713,10 +798,9 @@ static int prepare(context *c) {
         REQUIRE(resource_check(project, c->fixture) && project_tree(c->dir, manifest),
                 "输入摘要不匹配");
     } else {
-        REQUIRE(prior(c, 4, old, asset) && join(src, old, "PlumRTS.pck") &&
-                    copy_into(src, c->dir, "PlumRTS.pck") && join(p, c->dir, "PlumRTS.pck") &&
-                    pinned(p, asset) && !access(p, R_OK),
-                "本场 PCK 未签收或内容漂移");
+        REQUIRE(c->runtime && c->id > c->assembly.origin.attempt && join(p, c->dir, PTM_PACK_NAME) &&
+                    lstat(p, &(struct stat){0}) && errno == ENOENT, "本场装配缺失或有散放包");
+        strlcpy(asset, c->assembly.origin.pack, sizeof asset);
         REQUIRE(join(p, c->dir, "raw") && !mkdir(p, 0700), "场景要求独立空输出目录");
     }
     char body[1024];
@@ -1065,6 +1149,76 @@ static bool pack_ok(const unsigned char *p, size_t n, const char *project) {
     return true;
 }
 
+// Use the committed export, never an assumed "next" attempt number. A failed
+// export cannot become the source even if its file was written more recently.
+bool ptm_metal_export_proof(sqlite3 *sql, const char *root, int fixture, ptm_export_proof *out) {
+    const char *query =
+        "select a.id,c.run,c.hash,a.proof_sha,a.pid,a.birth from attempts a join steps s "
+        "on s.id=a.point,control c,plan p where a.point='C-export' and s.state='done' and "
+        "s.ord=5 and a.phase='committed' and a.result='已完成' and a.raw=0 and a.stream_ok=1 "
+        "and a.arm_ok=1 and a.eligible=1 and a.cause='' and a.image_sha=s.sha and a.input_hash=c.hash "
+        "and a.boot=c.boot and p.body->>'adapter'=? and c.protocol=3 "
+        "and (select count(*) from events where attempt=a.id and kind='metal-seal' and "
+        "detail=a.proof_sha)=1 and exists(select 1 from events where attempt=a.id and kind='handoff') "
+        "and exists(select 1 from events where attempt=a.id and kind='commit' and detail='verified') "
+        "and exists(select 1 from events where attempt=a.id and kind='launch' and source=a.parent and "
+        "detail->>'confirmed'=1 and detail->>'pid'=a.pid and detail->>'sha'=s.sha and "
+        "detail->>'birth_us'=a.birth) and exists(select 1 from events where attempt=a.id and "
+        "kind='waitpid' and source=a.parent and detail->>'raw'=0) limit 2";
+    sqlite3_stmt *st = NULL;
+    memset(out, 0, sizeof *out);
+    if (!ptm_metal_spec(sql, "C-export", fixture) ||
+        sqlite3_prepare_v2(sql, query, -1, &st, NULL) != SQLITE_OK)
+        return false;
+    sqlite3_bind_text(st, 1, fixture ? "metal_fixture" : "godot_metal_ac_v1", -1, SQLITE_STATIC);
+    bool ok = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_bytes(st, 1) == 36 &&
+              sqlite3_column_bytes(st, 2) == 64 && sqlite3_column_bytes(st, 3) == 64;
+    int pid = 0;
+    i64 birth = 0;
+    if (ok) {
+        out->attempt = sqlite3_column_int(st, 0);
+        strlcpy(out->run, (const char *)sqlite3_column_text(st, 1), sizeof out->run);
+        strlcpy(out->plan, (const char *)sqlite3_column_text(st, 2), sizeof out->plan);
+        strlcpy(out->seal, (const char *)sqlite3_column_text(st, 3), sizeof out->seal);
+        pid = sqlite3_column_int(st, 4);
+        birth = sqlite3_column_int64(st, 5);
+        ok = sqlite3_step(st) == SQLITE_DONE;
+    }
+    sqlite3_finalize(st);
+    char dir[PATH_MAX], path[PATH_MAX], project[PATH_MAX], hash[65], expected[65];
+    if (!ok || out->attempt <= 0 || pid <= 0 || !birth || !directory(root, true) ||
+        !join(path, root, "plan.json") || !pinned(path, out->plan) ||
+        snprintf(dir, sizeof dir, "%s/attempts/%d", root, out->attempt) >= PATH_MAX ||
+        !directory(dir, true) || !join(path, dir, "metal-result.json") ||
+        !pinned(path, out->seal))
+        return false;
+    char *receipt = ptm_read(path, 8192, NULL);
+    char *check = sqlite3_mprintf(
+        "?1->>'run_id'=%Q and ?1->>'attempt'=%d and ?1->>'point'='C-export' and "
+        "?1->>'source'=%Q and ?1->>'pid'=%d and ?1->>'birth_us'=%lld and ?1->>'result'=0",
+        out->run, out->attempt, fixture ? "metal_fixture" : "godot_metal_ac_v1", pid, birth);
+    ok = receipt && check && valid_json(sql, receipt) && condition(sql, receipt, check) &&
+         field(sql, receipt, "$.stdout_sha256", expected, sizeof expected) &&
+         join(path, dir, "stdout.log") && pinned(path, expected) &&
+         field(sql, receipt, "$.project_sha256", expected, sizeof expected) &&
+         project_tree(dir, hash) && SAME(expected, hash) &&
+         field(sql, receipt, "$.asset_sha256", out->pack, sizeof out->pack) &&
+         join(out->file, dir, PTM_PACK_NAME) && pinned(out->file, out->pack) &&
+         join(project, dir, "project") && resource_check(project, fixture);
+    sqlite3_free(check);
+    free(receipt);
+    size_t n = 0;
+    char *p = ok ? ptm_read(out->file, 64 << 20, &n) : NULL;
+    ok = p && pack_ok((unsigned char *)p, n, project);
+    if (ok) {
+        digest(p, n, hash);
+        ok = SAME(hash, out->pack);
+    }
+    free(p);
+    return ok;
+}
+
+
 static bool png(const char *path, int phase) {
     if (!regular(path))
         return false;
@@ -1228,7 +1382,10 @@ static bool config(context *c, const char *data) {
         "?1->>'main_engine_thread_id'=?1->>'caller_engine_thread_id' and "
         "json_type(?1,'$.focused')='true' and json_type(?1,'$.drawable')='true' and "
         "?1->>'window_mode'=0 and ?1->>'screen'=0 and ?1->>'screen_scale'=2 and "
-        "?1->>'max_screen_scale'=2 and ?1->>'hz'=60 and ?1->'points_derived'='[640,400]' and "
+        // Godot divides pixels by a float scale and serializes integral
+        // floats with a trailing .0. Accept only the two exact 640 x 400 forms.
+        "?1->>'max_screen_scale'=2 and ?1->>'hz'=60 and "
+        "?1->'points_derived' in ('[640,400]','[640.0,400.0]') and "
         "?1->'window_px'='[1280,800]' and ?1->'texture_px'='[1280,800]' and "
         "?1->'viewport_px'='[1280,800]' and ?1->'rd_px'='[1280,800]' and ?1->>'content_scale_mode'=0 "
         "and ?1->>'content_scale_factor'=1 and ?1->>'scaling_3d_scale'=1 and ?1->>'vsync'=%d and "
@@ -1433,12 +1590,18 @@ static int scene(context *c, char *out, const char *run, const char *dir) {
         }
     }
     REQUIRE(stage == 3 && draw > 0 && count > 1, "缺少首绘、完整输出或持续绘制");
+    char draw_sql[256], draw_ok[4];
+    snprintf(draw_sql, sizeof draw_sql,
+             "select count(*)=1 and min(detail)='%lld' from events where kind='first-draw-read' "
+             "and attempt=%d", draw, c->id);
+    REQUIRE(load(c->sql,draw_sql,NULL,draw_ok,sizeof draw_ok) && SAME(draw_ok,"1"),
+            "首绘标记和原始字节索引时间不一致");
     if (ptm_watch_window(c->root, c->id, c->fixture, draw, c->why, c->cap))
         return 2;
-    char clock[PATH_MAX] = "fixture";
-    if (!c->fixture)
-        REQUIRE(release_paths(c->image, clock) && signed_code(clock, MH_DYLIB, resources[3][1]),
-                "时钟签名发生变化");
+    char clock[PATH_MAX];
+    REQUIRE(c->runtime && release_paths(c->image, clock) && SAME(c->runtime->clock, clock) &&
+                signed_code(clock, MH_DYLIB, c->runtime->clock_sha),
+            "派生包时钟签名发生变化");
     if (ptm_watch_clock(c->root, c->id, c->fixture, clock, c->why, c->cap))
         return 2;
     REQUIRE(join(path, dir, "events.csv") && fresh(c, path) && ptm_hash(path, digest_value),
@@ -1552,7 +1715,8 @@ static int inspect(context *c, char *out, char asset[65], char project[65]) {
                      result == 1 ? "XML 断言失败" : "XML 名单、汇总或启动镜像不符");
         return result;
     }
-    uncolor(out);
+    if (c->n < 5)
+        uncolor(out);
     REQUIRE(!strstr(out, "FATAL:") && !strstr(out, "SCRIPT ERROR:") && !strstr(out, "Program crashed"),
             "进程报错或异常结束");
     if (c->n < 5) {
@@ -1572,8 +1736,22 @@ static int inspect(context *c, char *out, char asset[65], char project[65]) {
         REQUIRE(ok, "PCK 目录、有效载荷或资源身份错误");
         return 0;
     }
-    REQUIRE(prior(c, 4, old, previous) && join(path, c->dir, "PlumRTS.pck") && pinned(path, previous),
-            "PCK 不是本场已验证导出");
+    REQUIRE(c->runtime && join(path, c->dir, "metal-input.json") && regular(path),
+            "缺少本场装配输入");
+    char *input = ptm_read(path, 8192, NULL);
+    char *match = sqlite3_mprintf("?1->>'attempt'=%d and ?1->>'point'=%Q and ?1->>'run_id'=%Q and "
+                                  "?1->>'input_sha256'=%Q and ?1->>'fixture'=%d",
+                                  c->id, c->point, c->run, c->assembly.origin.pack, c->fixture);
+    bool matched = input && match && valid_json(c->sql, input) && condition(c->sql, input, match);
+    free(input);
+    sqlite3_free(match);
+    REQUIRE(matched, "PCK 不是本场已验证导出");
+    if (c->fixture) {
+        char *readback = join(path, c->dir, "raw/fixture-pack.sha256") ? ptm_read(path, 64, NULL) : NULL;
+        bool ok = readback && SAME(readback, c->assembly.origin.pack);
+        free(readback);
+        REQUIRE(ok, "签名夹具未从自身包中读取本场 PCK");
+    }
     REQUIRE(join(dir, c->dir, "raw") && join(path, dir, "run.json") && fresh(c, path) &&
                 ptm_hash(path, asset),
             "未取得同次场景结果");
@@ -1606,6 +1784,10 @@ static int verify(context *c) {
              "\"score_sha256\":\"%s\",\"result\":%d}\n",
              c->fixture ? "metal_fixture" : "godot_metal_ac_v1", c->run, c->id, c->point, c->pid,
              c->birth, hash, asset, project, score, rc);
+    if (c->runtime && !ptm_receipt_binding(c->sql, c->root, c->id, &c->assembly, body, sizeof body)) {
+        snprintf(c->why, c->cap, "装配回执关联失败");
+        return 2;
+    }
     REQUIRE(store_file(c->dir, "metal-result.json", body), "核验证据写入或重入一致性失败");
     return rc;
 }

@@ -1,3 +1,4 @@
+#include "assembly.h"
 #include "adapter.h"
 #include "metal.h"
 #include "pairs.h"
@@ -22,6 +23,7 @@ static void snapshot(void) {
         "('中断','功能失败')),'restarts',(select count(*) from attempts where previous>0),"
         "'blocked',(select count(*) from steps where block!='' or state='unknown'),"
         "'watch',coalesce((select value from run_facts where key='watch'),''),"
+        "'assembly',json((select value from run_facts where key='assembly')),"
         "'roles',(select "
         "json_group_array(json_object('role',role,'failures',failures,'version',version)) from roles "
         "where pending),"
@@ -141,7 +143,20 @@ static observation verify_next(void) {
         if (metal_plan) {
             char why[4096] = {0};
             obs.verdict = ptm_metal_verify(home, id, simulated, why, sizeof why);
+            if (!obs.verdict && !ptm_assembly_pair(id)) {
+                strlcpy(why, "pair.assembly.evidence", sizeof why);
+                obs.verdict = 2;
+            }
             strlcpy(obs.detail, why, sizeof obs.detail);
+            if (!simulated && obs.verdict && *why) {
+                snprintf(path, sizeof path, "attempts/%d/verification-%d.txt",id,obs.generation);
+                int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,0600);
+                bool saved = fd >= 0 && write(fd, why, strlen(why)) == (ssize_t)strlen(why);
+                if (fd >= 0 && close(fd))
+                    saved = false;
+                if (!saved)
+                    ptm_event(id,"gap","private verification note unavailable");
+            }
             snprintf(path, sizeof path, "attempts/%d/metal-result.json", id);
             if (!ptm_hash(path, obs.proof))
                 obs.verdict = 2;
@@ -292,6 +307,8 @@ static int dispatch(void) {
     }
     if (!*point)
         return 0;
+    if (metal_plan && ptm_metal_role(point) > 0 && !ptm_int("select count(*) from assembly"))
+        return -1;
     ptm_sql("insert into attempts(point,previous,ordinal,phase,start_ns,started_mono,boot) select "
             "%Q,coalesce(max(id),0),count(*)+1,'intent',%lld,%lld,%Q from attempts where point=%Q",
             point, ptm_wall(), ptm_now(), session, point);
@@ -366,11 +383,17 @@ void ptm_executor(void) {
         ptm_route();
         int sent = watch ? 0 : dispatch();
         ptm_sql("commit");
-        if (sent)
+        if (sent > 0)
             interrupt_once("intent");
         if (id) {
             interrupt_once("post-commit");
             ptm_event(id, "durable", "sqlite-full");
+        }
+        if (sent < 0) {
+            // No target exists. The ledger is unlocked; the independent host,
+            // watch and supervisor remain live throughout packaging.
+            ptm_assembly_prepare();
+            sent = 0;
         }
         i64 seq = ptm_int("select max(seq) from events");
         if (seq != shown) {

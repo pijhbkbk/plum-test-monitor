@@ -28,6 +28,10 @@ extern int metal_plan;
 extern int legacy;
 int ptm_live_valid(void);
 int ptm_budget_available(const char *point);
+int ptm_budget_fits(const char *point, i64 left);
+bool ptm_entry_allowed(int metal, int fixture, int live, int tty, int resume);
+bool ptm_same_confirmation(const char *expected, const char *response, const char *preview,
+                           size_t size, const char *readback, size_t bytes);
 int ptm_test_hook(const char *role, int id, char *out, size_t cap);
 #define SAME(a, b) (strcmp((a), (b)) == 0)
 #define CHECK(x)                                                                                       \

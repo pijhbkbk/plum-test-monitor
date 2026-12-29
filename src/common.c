@@ -31,12 +31,19 @@ int ptm_test_hook(const char *role, int id, char *out, size_t cap) {
         return 0;
     return strlcpy(out, start + 1, cap) < cap;
 }
-int ptm_budget_available(const char *point) {
-    if (!metal_plan || simulated)
-        return 1;
-    if (!ptm_live_valid())
-        return 0;
-    i64 left = ptm_int("select until_s from live_gate") * 1000000000LL - ptm_wall();
+// Pure comparisons shared with the isolated checks. These helpers never
+// create a service, live grant, target, or interaction.
+bool ptm_same_confirmation(const char *expected, const char *response, const char *preview,
+                           size_t size, const char *readback, size_t bytes) {
+    return expected && response && preview && size && readback && size == bytes &&
+           SAME(expected, response) && !memcmp(preview, readback, size);
+}
+bool ptm_entry_allowed(int metal, int fixture, int live, int tty, int resume) {
+    if (live)
+        return metal && !fixture && tty && !resume;
+    return !metal || fixture;
+}
+int ptm_budget_fits(const char *point, i64 left) {
     i64 reserved = ptm_int("select "
                            "(coalesce(json_extract(body,'$.budget.tail_s'),30)+coalesce(json_extract("
                            "body,'$.budget.recovery_s'),60))*1000 from plan");
@@ -44,7 +51,16 @@ int ptm_budget_available(const char *point) {
         "select sum(v.spec->>'timeout_ms') from steps s join steps v on v.ord>=s.ord and (v.id=s.id or "
         "(s.unit!='point' and v.unit=s.unit) or (s.ord between 2 and 4 and v.ord<=4)) where s.id=%Q",
         point);
-    return required > 0 && left >= (required + reserved) * 1000000LL;
+    return required > 0 && required <= 7495000 && reserved == 90000 &&
+           left >= (required + reserved) * 1000000LL;
+}
+int ptm_budget_available(const char *point) {
+    if (!metal_plan || simulated)
+        return 1;
+    if (!ptm_live_valid())
+        return 0;
+    i64 left = ptm_int("select until_s from live_gate") * 1000000000LL - ptm_wall();
+    return ptm_budget_fits(point, left);
 }
 _Noreturn void ptm_die(const char *msg) {
     fprintf(stderr, "操作未完成 · %s\n", msg);

@@ -1,3 +1,5 @@
+#include "assembly.h"
+#include "watch.h"
 #include "pairs.h"
 #include "ptm.h"
 #include "score.h"
@@ -164,11 +166,16 @@ static void metal_evidence(int id) {
         gap(id, -1, 0, -1, "metal-seal-unavailable");
     snprintf(src, sizeof src, "watch/windows/%d.jsonl", id);
     size_t count = 0;
-    char *windows = ptm_read(src, 16777216, &count);
+    bool project = !private_data && ptm_int("select protocol=3 from control");
+    char *windows = project ?
+        ptm_public_windows(home, id, ptm_int("select clock_dev from runtime_bindings where attempt=%d",id),
+                           ptm_int("select clock_inode from runtime_bindings where attempt=%d",id),&count)
+        : ptm_read(src, 32 << 20, &count);
     if (windows) {
         entry(src, windows, count);
         free(windows);
-    }
+    } else if (!access(src,F_OK))
+        gap(id,-1,0,-1,"windows-unavailable");
     const char *names[] = {"run.json", "steady.csv", "events.csv", NULL};
     for (int i = 0; names[i]; i++) {
         snprintf(src, sizeof src, "attempts/%d/raw/%s", id, names[i]);
@@ -194,10 +201,45 @@ static void metal_evidence(int id) {
         free(data);
     }
     if (private_data || simulated) {
-        if (private_data)
+        if (private_data) {
             artifact(id, "metal-input.json");
+            if (ptm_int("select protocol=3 from control")) {
+                char note[80];
+                snprintf(note, sizeof note, "verification-%lld.txt",
+                         ptm_int("select verification from chosen where id=%d",id));
+                artifact(id, note);
+            }
+        }
         artifact(id, "tests.xml");
     }
+}
+// Project the publication event at the requested cutoff. Range and single-arm
+// views may carry an earlier source receipt, never a later assembly or proof.
+static void assembly_evidence(int state, const ptm_assembly *a) {
+    table("bindings.csv",
+          "select b.attempt,b.role,b.source_sha,b.launch_sha,b.clock_sha,b.pck,"
+          "b.export_attempt,b.assembly_sha,b.argv_sha from runtime_bindings b "
+          "join chosen c on c.id=b.attempt where c.pid is not null order by b.attempt", 0);
+    if (!state)
+        return;
+    if (state < 0) {
+        gap(0, -1, 0, -1, "assembly-evidence-changed");
+        return;
+    }
+    entry("assembly/manifest.json", a->manifest, strlen(a->manifest));
+    entry("assembly/receipt.json", a->receipt, strlen(a->receipt));
+    table("assembly/publication.csv",
+          "select e.seq,e.wall_ns,e.mono_ns,b.sha,b.export_attempt,b.export_proof,b.pck "
+          "from assembly b join events e on e.seq=b.published_seq", 0);
+    char path[256];
+    snprintf(path, sizeof path, "attempts/%d/metal-result.json", a->origin.attempt);
+    size_t n = 0;
+    char *bytes = ptm_read(path, 8192, &n);
+    CHECK(bytes && n && !memchr(bytes, 0, n));
+    entry("assembly/export-result.json", bytes, n);
+    free(bytes);
+    if (private_data)
+        entry("assembly/identity.json", a->identities, strlen(a->identities));
 }
 static void watch_evidence(void) {
     size_t count = 0;
@@ -398,6 +440,9 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
     if (!SAME(scope, "all"))
         cutoff = ptm_int("select max(seq) from selected");
     project_at_cutoff();
+    ptm_assembly assembly;
+    int m31 = metal_plan && ptm_int("select protocol=3 from control");
+    int assembly_state = m31 ? ptm_assembly_project(until_ns, &assembly) : 0;
     if (metal_plan)
         CHECK(ptm_score_project(db) == 0);
     if (!private_data) {
@@ -439,10 +484,19 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
                   "select c.*,s.unit,s.spec->>'side' as side,s.spec->>'mode' as mode,s.spec->>'stage' "
                   "as stage from chosen c join steps s on s.id=c.point order by c.id",
                   0);
-            table("processes.csv",
-                  "select a.id,a.pid,a.birth,a.boot,a.parent,s.sha,a.reaped_ns,a.raw,a.phase from "
-                  "chosen a join steps s on a.point=s.id where a.pid is not null order by a.id",
-                  0);
+            if (m31) {
+                table("processes.csv",
+                      "select a.id,a.pid,a.birth,a.boot,a.parent,a.image_sha sha,a.reaped_ns,a.raw,"
+                      "a.phase,s.sha source_image_sha256,a.image_sha launch_image_sha256,"
+                      "b.role,b.assembly_sha assembly_sha256,b.pck pck_sha256 from chosen a join steps s "
+                      "on s.id=a.point left join runtime_bindings b on b.attempt=a.id where "
+                      "a.pid is not null order by a.id", 0);
+                assembly_evidence(assembly_state, &assembly);
+            } else {
+                table("processes.csv",
+                      "select a.id,a.pid,a.birth,a.boot,a.parent,s.sha,a.reaped_ns,a.raw,a.phase from "
+                      "chosen a join steps s on a.point=s.id where a.pid is not null order by a.id", 0);
+            }
             const char *event =
                 "select "
                 "json_object('seq',seq,'wall_ns',wall_ns,'mono_ns',mono_ns,'offset_s',utc_offset,'boot'"
@@ -576,6 +630,10 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
                      "plan),'pair_schema',%d,'display','samples.csv','crash_index','not "
                      "collected') from control",
                      os, scope, from_ns, until_ns, cutoff, private_data, missing, legacy ? 1 : 2);
+        if (m31)
+            manifest = ptm_text("select json_set(%Q,'$.protocol',3,'$.assembly_state',%d,"
+                                "'$.assembly_sha256',%Q)", manifest, assembly_state,
+                                assembly_state == 1 ? assembly.sha : NULL);
         entry("manifest.json", manifest, strlen(manifest));
         seal();
     } else {
@@ -586,7 +644,8 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
         // Detect replacement while preparing a report. The exclusive rename
         // is never reached for a mixed snapshot.
         int arms = ptm_int("select sum(arm_ok) from chosen");
-        if (ptm_score_project(db) || arms != ptm_int("select sum(arm_ok) from chosen")) {
+        if ((m31 && ptm_assembly_project(until_ns, &assembly) != assembly_state) ||
+            ptm_score_project(db) || arms != ptm_int("select sum(arm_ok) from chosen")) {
             fclose(out);
             unlink(temp);
             ptm_die("导出时原始帧发生变化，请核对原件");

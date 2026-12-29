@@ -136,6 +136,34 @@ static void windows(const char *root, const char *run) {
     sample.owner.birth_us++;
     REQUIRE(!ptm_write_window(root, &sample));
     REQUIRE(ptm_verify_windows(root, &instance, draw, NULL, why, sizeof why));
+    sample.owner = instance;
+    sample.owner.attempt = instance.attempt = 5;
+    sample.mono_ns = draw;
+    REQUIRE(!ptm_write_window(root, &sample));
+    ++sample.window_id;
+    ++sample.mono_ns;
+    REQUIRE(!ptm_write_window(root, &sample));
+    REQUIRE(ptm_verify_windows(root, &instance, draw, NULL, why, sizeof why));
+    char old[PATH_MAX], current[PATH_MAX];
+    snprintf(old,sizeof old,"%s/source.clock",root);
+    snprintf(current,sizeof current,"%s/runtime.clock",root);
+    for (int k=0;k<2;k++) {
+        int fd=open(k ? current : old,O_WRONLY|O_CREAT|O_EXCL,0600);
+        REQUIRE(fd>=0 && write(fd,"clock",5)==5 && !close(fd));
+    }
+    struct stat st;
+    REQUIRE(!stat(current,&st));
+    sample.owner.attempt = instance.attempt = 6;
+    sample.clock_device = (uint32_t)st.st_dev;
+    sample.clock_inode = st.st_ino;
+    REQUIRE(!ptm_write_window(root,&sample));
+    REQUIRE(!ptm_verify_windows(root,&instance,0,current,why,sizeof why));
+    REQUIRE(ptm_verify_windows(root,&instance,0,old,why,sizeof why) && !strcmp(why,"clock.mismatch"));
+    sample.owner.attempt = instance.attempt = 7;
+    sample.clock_inode = sample.clock_device = 0;
+    REQUIRE(!ptm_write_window(root,&sample));
+    REQUIRE(ptm_verify_windows(root,&instance,0,current,why,sizeof why) && !strcmp(why,"clock.unobserved"));
+    puts("I02 identical clock bytes: runtime inode accepted, source inode and missing mapping rejected");
     puts("watch.window pre-focus wait, 20s + 8s inclusive, +1ns rejected, late focus and owner "
          "mismatch rejected");
 }

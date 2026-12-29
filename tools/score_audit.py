@@ -292,6 +292,162 @@ def check_export(directory):
     return manifest, {s["id"]:s for s in plan["steps"]}
 
 
+def verify_assembly(directory, manifest, steps, attempts, events):
+    """Cross-check the publication and every visible derived identity, without resolving any path."""
+    def sha(p):
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+    def pin(v):
+        return isinstance(v, str) and len(v) == 64 and set(v) <= set("0123456789abcdef")
+
+    def side(point):
+        return "C" if point == "C-service" else point[-1]
+
+    plan = load(directory/"plan.json")
+    if manifest.get("protocol") != 3:
+        need(plan.get("profile", {}).get("revision") != "r10-ptm-2", "missing M3.1 identity")
+        return
+    need(plan["profile"]["revision"] == "r10-ptm-2" and
+         plan["profile"]["release_pack"] == "bundle_resources_v1", "unknown package policy")
+    fixture = manifest["adapter"] == "metal_fixture"
+    complete = manifest["scope"] == "all"
+    if manifest["private"] or fixture:
+        need(sha(directory/"plan.json") == manifest["plan_sha256"], "private plan identity")
+    order = ["C-tests", "cold", "warm", "repeat", "C-export",
+             "smoke-pace-A", "smoke-pace-C", "smoke-free-A", "smoke-free-C", "C-service"]
+    order.extend(f"{mode}-{i}-{role}" for mode, orders in ORDERS.items()
+                 for i, pair in enumerate(orders, 1) for role in pair)
+    need([s["id"] for s in plan["steps"]] == order and len(steps) == 34, "frozen release order")
+    release = [r for r in attempts if r["point"] in order[5:] and r["pid"]]
+    active = [r for r in release if r["arm_ok"] == "1"]
+    state = manifest["assembly_state"]
+    folder = directory/"assembly"
+    public = folder/"manifest.json"
+    processes = rows(directory/"processes.csv")
+    by_id = {p["id"]:p for p in processes}
+    bindings = rows(directory/"bindings.csv")
+    index = {b["attempt"]:b for b in bindings}
+    need(len(processes) == len(by_id) and set(by_id) == {r["id"] for r in attempts if r["pid"]},
+         "process coverage")
+    need(len(index) == len(bindings) and set(index) == {r["id"] for r in release},
+         "assembly link coverage")
+    for r in attempts:
+        if r["pid"]:
+            p = by_id[r["id"]]
+            need(p["sha"] == p["launch_image_sha256"] == r["image_sha"] and
+                 all(p[k] == r[k] for k in ("pid","birth","boot","parent","raw","phase","reaped_ns")),
+                 "actual process identity")
+    if state != 1:
+        need(state in (-1, 0) and not active and not public.exists() and
+             manifest["assembly_sha256"] is None and not manifest["engine_scores"] and
+             (not release or state == -1), "score or receipt before valid publication")
+        if state == -1:
+            need(any(g["reason"] == "assembly-evidence-changed" for g in rows(directory/"gaps.csv")),
+                 "missing evidence gap")
+        return
+    app = load(public)
+    digest = sha(public)
+    receipt = load(folder/"receipt.json")
+    need(app["schema"] == receipt["schema"] == 1 and app["release_pack"] == "bundle_resources_v1"
+         and app["run_id"] == manifest["run_id"] and app["plan_sha256"] == manifest["plan_sha256"]
+         and app["fixture"] == int(fixture) and app["job"] > 0 and
+         manifest["assembly_sha256"] == digest == receipt["assembly_sha256"] and
+         pin(receipt["identity_sha256"]), "assembly identity")
+    if manifest["private"]:
+        need(sha(folder/"identity.json") == receipt["identity_sha256"], "runtime paths changed")
+        identities = load(folder/"identity.json")
+        need(identities["A"]["clock_ino"] != identities["C"]["clock_ino"], "shared clock file")
+    else:
+        need(not (folder/"identity.json").exists(), "private identities in redacted export")
+    publication, = rows(folder/"publication.csv")
+    export_id = app["export_attempt"]
+    proof = load(folder/"export-result.json")
+    need(publication["sha"] == digest and int(publication["wall_ns"]) <= manifest["until_ns"]
+         and publication["pck"] == app["pck_sha256"] and pin(publication["pck"]) and
+         int(publication["export_attempt"]) == export_id == proof["attempt"] and
+         publication["export_proof"] == app["export_proof_sha256"] == sha(folder/"export-result.json")
+         and proof["run_id"] == app["run_id"] and proof["point"] == "C-export" and
+         proof["source"] == manifest["adapter"] and proof["result"] == 0
+         and proof["asset_sha256"] == app["pck_sha256"], "committed export origin")
+    if complete:
+        record, = [r for r in attempts if int(r["id"]) == export_id]
+        published, = [e for e in events if e["kind"] == "assembly-published"]
+        seals = [e for e in events if e["attempt"] == export_id and e["kind"] == "metal-seal"]
+        need(len(seals) == 1 and seals[0]["detail"] == record["proof_sha"] == app["export_proof_sha256"]
+             and seals[0]["seq"] < published["seq"] == int(publication["seq"])
+             and published["wall_ns"] == int(publication["wall_ns"]) and
+             json.loads(published["detail"]) == receipt and record["point"] == "C-export" and
+             record["arm_ok"] == "1" and record["raw"] == "0" and record["stream_ok"] == "1"
+             and int(record["pid"]) == proof["pid"] and int(record["birth"]) == proof["birth_us"]
+             and sha(directory/"streams"/str(export_id)/"metal-result.json") == record["proof_sha"]
+             and any(e["attempt"] == export_id and e["kind"] == "handoff" and
+                     e["seq"] < published["seq"] for e in events), "export handoff or publication")
+    expected = {"A":"30f6cf308f9a9ed3a8d89a677153684aa8fea7392a2cc2bafc90ae6da9adb0b9",
+                "C":"08163721a1981c90423892923f78fafeaef87d4e6fe8b4fed983550d38182f77"}
+    for role in "AC":
+        obj = app[role]
+        need(obj["role"] == role and obj["pck_sha256"] == app["pck_sha256"] and
+             obj["arch"] == "arm64" and obj["entitlements"] is False and
+             all(obj[k] is True for k in ("adhoc","strict_nested","same_code","unique_candidate"))
+             and all(pin(obj[k]) for k in ("source_image_sha256","launch_image_sha256","clock_sha256",
+                                           "code_sha256","plist_sha256","resources_sha256")),
+             "unverified assembly role")
+        if not fixture:
+            need(obj["source_image_sha256"] == expected[role] and
+                 obj["clock_sha256"] == "e241902e0cce57de37cf3cbd1c3f7c567a17dfde204b0a9c92324ac0239abfde"
+                 and obj["identifier"] == "local.plum.r4lab", "unregistered source role")
+    need(app["A"]["clock_sha256"] == app["C"]["clock_sha256"] and
+         app["A"]["launch_image_sha256"] != app["C"]["launch_image_sha256"], "role separation")
+    for r in release:
+        i = r["id"]
+        role = side(r["point"])
+        p, b, obj = by_id[i], index[i], app[role]
+        need(int(i) > export_id == int(b["export_attempt"]) and p["role"] == b["role"] == role and
+             r["input_hash"] == app["plan_sha256"] and
+             p["source_image_sha256"] == b["source_sha"] == obj["source_image_sha256"] and
+             b["launch_sha"] == obj["launch_image_sha256"] and b["clock_sha"] == obj["clock_sha256"]
+             and p["pck_sha256"] == b["pck"] == obj["pck_sha256"] and
+             p["assembly_sha256"] == b["assembly_sha"] == digest and pin(b["argv_sha"]),
+             "cross-run, role, clock or package drift")
+        if complete:
+            e, = [e for e in events if e["attempt"] == int(i) and e["kind"] == "launch"]
+            detail = json.loads(e["detail"])
+            need(e["seq"] > int(publication["seq"]) and detail["assembly_sha256"] == digest and
+                 detail["argv_sha256"] == b["argv_sha"] and detail["sha"] == r["image_sha"],
+                 "launch binding")
+        if r["arm_ok"] != "1":
+            continue
+        proof_file = directory/"streams"/i/"metal-result.json"
+        item = load(proof_file)
+        need(sha(proof_file) == r["proof_sha"] and p["launch_image_sha256"] == b["launch_sha"] and
+             item["assembly_sha256"] == digest and item["role"] == role and
+             item["point"] == r["point"] and item["attempt"] == int(i) and item["result"] == 0 and
+             item["run_id"] == manifest["run_id"] and item["launch_image_sha256"] == b["launch_sha"] and
+             item["export_attempt"] == export_id and item["pck_sha256"] == app["pck_sha256"] and
+             item["pid"] == int(r["pid"]) and item["birth_us"] == int(r["birth"]) and
+             item["source"] == manifest["adapter"] and item["pack_open_observed"] is False,
+             "sealed role association")
+        wf = directory/"watch/windows"/(i+".jsonl")
+        need(sha(wf) == item["windows_sha256" if manifest["private"] else "public_windows_sha256"],
+             "window evidence changed")
+        mapped = False
+        for line in wf.read_bytes().splitlines():
+            w = json.loads(line,object_pairs_hook=parse_object)
+            need(w["pid"] == int(r["pid"]) and w["attempt"] == int(i) and
+                 w["birth_us"] == int(r["birth"]) and w["run"] == app["run_id"] and
+                 w["fixture"] == int(fixture), "window generation")
+            if manifest["private"]:
+                if w["clock_dev"] or w["clock_ino"]:
+                    need(w["clock_dev"] == identities[role]["clock_dev"] and
+                         w["clock_ino"] == identities[role]["clock_ino"], "clock identity")
+                    mapped = True
+            else:
+                need("clock_ino" not in w and "clock_dev" not in w and w["clock_match"] in (0,1),
+                     "clock status or redaction")
+                mapped |= w["clock_match"] == 1
+        need(mapped,"clock not observed")
+
+
 def audit(directory,unit_test=False):
     if unit_test:
         manifest,steps={"adapter":"metal_fixture"},{}
@@ -313,6 +469,8 @@ def audit(directory,unit_test=False):
     expected=dict(schema="PTM-Metal-Score-1",source=manifest["adapter"],seed=20261226,
                   resamples=10000,index_fnv64=f"{index_witness:016x}")
     attempts=rows(directory/"attempts.csv")
+    if not unit_test:
+        verify_assembly(directory,manifest,steps,attempts,events)
     seen=set()
     grouped={}
     for r in attempts:
@@ -411,6 +569,9 @@ def audit(directory,unit_test=False):
         expected[mode]=result
     need(not grouped,"unknown pair")
     compare(score,expected)
+    if not unit_test:
+        need(manifest["engine_scores"] == (0 if fixture else
+             sum(expected[m]["final"]["complete_pairs"] for m in ORDERS)), "score domain count")
     return expected
 
 

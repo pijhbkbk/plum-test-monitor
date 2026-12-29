@@ -212,7 +212,9 @@ static void *observe_windows(void *context) {
                 row.window_id = seen;
                 row.width = 640;
                 row.height = 400;
-                dev = ino = 1;
+                // Synthetic window, real mapping of the fixture's signed dylib.
+                if (!ino)
+                    ptm_watch_mapping(row.owner.pid, "libplum_clock.dylib", &dev, &ino);
             } else {
                 row.permission = atomic_load(&run->permission);
                 ptm_watch_desktop(&row);
@@ -1178,7 +1180,26 @@ int ptm_watch_worker(const char *root) {
 }
 
 #ifndef PTM_WATCH_TEST
-int main(int argc, char **argv) { return argc == 2 ? ptm_watch_worker(argv[1]) : 64; }
+int main(int argc, char **argv) {
+    // Query this exact signed helper. A different responsible process may
+    // yield different access. No request, marker, log reader, ledger or G0.
+    if (argc == 2 && !strcmp(argv[1],"--preflight")) {
+        ptm_conditions env = {0};
+        ptm_watch_environment(&env);
+        long long start = ptm_watch_time();
+        int access = ptm_screen_permission();
+        long long elapsed = ptm_watch_time() - start;
+        printf("{\"offline\":true,\"unix_s\":%lld,\"uid\":%u,\"pid\":%d,"
+               "\"access\":%d,\"fresh\":%d,\"elapsed_ns\":%lld,\"screen\":%d,"
+               "\"ws\":%d,\"ws_birth\":%lld,\"ac\":%d,\"lid\":%d,\"unlocked\":%d,"
+               "\"low_power\":%d,\"thermal\":%d,\"pressure\":%d,\"swapouts\":%lld,"
+               "\"swap_bytes\":%lld}\n", (long long)time(NULL),getuid(),getpid(),access,
+               elapsed < 240 * PTM_MS,elapsed,env.screen,env.ws,env.ws_birth,env.ac,env.lid,
+               env.unlocked,env.low_power,env.thermal,env.pressure,env.swapouts,env.swap_bytes);
+        return 0;
+    }
+    return argc == 2 ? ptm_watch_worker(argv[1]) : 64;
+}
 #endif
 
 #ifdef PTM_WATCH_TEST
