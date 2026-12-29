@@ -676,6 +676,9 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
         if (m31 && ptm_int("select exists(select 1 from run_facts "
                            "where key='timing_schema' and value='1')"))
             manifest = ptm_text("select json_set(%Q,'$.timing_schema',1)", manifest);
+        if (m31 && ptm_int("select exists(select 1 from run_facts "
+                           "where key='front_schema' and value='2')"))
+            manifest = ptm_text("select json_set(%Q,'$.front_schema',2)", manifest);
         entry("manifest.json", manifest, strlen(manifest));
         seal();
     } else {

@@ -60,6 +60,8 @@ test:
 	"$(B)/score-test" "$(RESULT)/score" > "$(RESULT)/score.log"
 	$(CC) $(FLAGS) -fobjc-arc -DPTM_WATCH_TEST tests/watch_test.c $(WATCH) -o "$(B)/watch-test"
 	"$(B)/watch-test" "$(RESULT)" > "$(RESULT)/watch.log"
+	$(CC) $(FLAGS) -fobjc-arc -DPTM_WATCH_TEST -DPTM_FRONT_TEST tests/front_sample_test.c tests/front_fake.m $(WATCH) -o "$(B)/front-test"
+	"$(B)/front-test" "$(RESULT)" > "$(RESULT)/front.log"
 	python3 -IB tools/score_audit.py --unit "$(RESULT)/score" > "$(RESULT)/score-audit.json"
 	$(CC) $(FLAGS) $(XML) -DPTM_METAL_UNIT tests/metal_test.c src/assembly.c src/bundle.c tests/metal_fixture.c tests/score_fixture.c src/common.c src/adapter.c src/watch.c src/window_io.c src/score.c $(METAL_LIBS) -lz -lsqlite3 -o "$(B)/metal-test"
 	"$(B)/metal-test" "$(CURDIR)/plans" "$(RESULT)/metal-unit" > "$(RESULT)/metal.log"

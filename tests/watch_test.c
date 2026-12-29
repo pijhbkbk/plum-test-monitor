@@ -366,7 +366,7 @@ static void queue_cases(const char *root, const char *run) {
 int main(int argc, char **argv) {
     umask(077);
     if (argc == 3 && !strcmp(argv[1], "--isolated"))
-        return ptm_watch_worker(argv[2]);
+        return ptm_watch_main(argv[2]);
     REQUIRE(argc == 2 && argv[1][0] == '/');
     char root[PATH_MAX], second[PATH_MAX], run[37], self[PATH_MAX], raw[PATH_MAX];
     uint32_t size = sizeof raw;
@@ -384,12 +384,17 @@ int main(int argc, char **argv) {
     REQUIRE(!mkdir("watch/windows", 0700));
     windows(root, run);
     queue_cases(root,run);
-    ptm_conditions host;
-    ptm_watch_environment(&host);
-    REQUIRE(host.ws > 1 && host.ws_birth > 0 && host.swapouts >= 0);
-    printf("watch.native single read only: internal_60hz_2x=%d ac=%d console=%d pressure=%d "
-           "thermal=%d window_permission=%d\n",
-           host.screen, host.ac, host.unlocked, host.pressure, host.thermal, ptm_screen_permission());
+    const char *offline = getenv("PTM_OFFLINE_ONLY");
+    if (offline && !strcmp(offline, "1")) {
+        puts("watch.native host read and permission query NOT_RUN (offline only)");
+    } else {
+        ptm_conditions host;
+        ptm_watch_environment(&host);
+        REQUIRE(host.ws > 1 && host.ws_birth > 0 && host.swapouts >= 0);
+        printf("watch.native single read only: internal_60hz_2x=%d ac=%d console=%d pressure=%d "
+               "thermal=%d window_permission=%d\n",
+               host.screen, host.ac, host.unlocked, host.pressure, host.thermal, ptm_screen_permission());
+    }
     unsigned long long dev = 0, ino = 0;
     struct stat st;
     int mapped = ptm_watch_mapping(getpid(), strrchr(self, '/') + 1, &dev, &ino);

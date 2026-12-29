@@ -16,7 +16,7 @@ typedef struct {
 
 typedef struct {
     char run[37];
-    int attempt, fixture, pid;
+    int attempt, fixture, pid, front_schema;
     long long birth_us, launch_ns, end_ns;
 } ptm_instance;
 
@@ -24,6 +24,10 @@ typedef struct {
     ptm_instance owner;
     long long mono_ns;
     int focused, permission, display, onsite, window_id, x, y, width, height;
+    // focused is the historical compatibility bit, never a key-window attestation.
+    int front_schema, foreground, key_window;
+    unsigned front_seq;
+    long long begin_ns, front_ns;
     unsigned long long clock_device, clock_inode;
 } ptm_observation;
 
@@ -58,7 +62,19 @@ int ptm_instance_lookup(sqlite3 *reader, int id, ptm_instance *instance);
 int ptm_verify_windows(const char *root, const ptm_instance *instance, long long draw_ns,
                        const char *clock_path, char *why, size_t cap);
 void ptm_watch_environment(ptm_conditions *conditions);
+// The process entry owns the main run loop for the watch lifetime. The
+// controller and its children join before the bridge releases the source.
+int ptm_watch_main(const char *root);
+void ptm_watch_cancel(void);
 void ptm_watch_desktop(ptm_observation *row);
+#ifdef PTM_FRONT_TEST
+int ptm_front_test_pid(void);
+void ptm_front_test_window(ptm_observation *row);
+int ptm_front_test_fail(int stage);
+void ptm_front_test_wake(void);
+uint64_t ptm_front_test_pending(void);
+int ptm_front_test_delivery(void);
+#endif
 int ptm_screen_permission(void);
 int ptm_watch_mapping(pid_t pid, const char *name, unsigned long long *dev, unsigned long long *ino);
 enum {

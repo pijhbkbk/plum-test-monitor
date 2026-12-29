@@ -1,4 +1,5 @@
 #include "watch.h"
+#include "front_sample.h"
 #include "watch_internal.h"
 #include "window_io.h"
 #include "watch_trace.h"
@@ -40,7 +41,29 @@ typedef struct {
 #endif
 } watch_run;
 
-static volatile sig_atomic_t interrupted;
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal-safe stop flag required");
+static atomic_int interrupted, loop_failure;
+void ptm_watch_cancel(void) {
+    atomic_store(&loop_failure, 1);
+    atomic_store(&interrupted, 1);
+}
+
+// Stage numbers are used only to inject partial starts in the isolated helper.
+static int start_thread(int stage, pthread_t *thread, void *(*job)(void *), void *arg) {
+#ifdef PTM_FRONT_TEST
+    if (ptm_front_test_fail(stage))
+        return EAGAIN;
+#else
+    (void)stage;
+#endif
+    return pthread_create(thread, NULL, job, arg);
+}
+
+static void join_thread(pthread_t thread) {
+    if (pthread_join(thread, NULL))
+        abort(); // Do not return while a worker could still borrow stack storage.
+}
+
 static void stop(int sig) {
     (void)sig;
     interrupted = 1;
@@ -229,12 +252,22 @@ static void *observe_windows(void *context) {
             atomic_store(&run->attempt, row.owner.attempt);
             if (!active.attempt)
                 dev = ino = 0;
-            long long begin = ptm_watch_time();
+            row.front_schema = 2;
+            row.front_seq = count + 1;
+            row.key_window = PTM_FRONT_UNKNOWN; // Only the target can attest its own key window.
+            row.begin_ns = ptm_watch_time();
             if (run->fixture) {
-                row.permission = row.display = row.onsite = row.focused = 1;
+#ifdef PTM_FRONT_TEST
+                row.permission = 1;
+                ptm_watch_desktop(&row); // Isolated source, no system or window API.
+#else
+                row.front_ns = row.begin_ns;
+                row.foreground = PTM_FRONT_TARGET;
+                row.permission = row.display = row.onsite = 1;
                 row.window_id = row.owner.attempt;
                 row.width = 640;
                 row.height = 400;
+#endif
             } else {
                 row.permission = atomic_load(&run->permission);
                 ptm_watch_desktop(&row);
@@ -243,10 +276,14 @@ static void *observe_windows(void *context) {
                 ptm_watch_mapping(row.owner.pid, "libplum_clock.dylib", &dev, &ino);
             row.clock_device = dev;
             row.clock_inode = ino;
+            // Timestamp before the second birth check so the sample cannot
+            // postdate the same child's actual reap. Never clear permission
+            // on timeout or publish a late reply under a reused PID.
             row.mono_ns = ptm_watch_time();
-            if (row.mono_ns - begin > 240 * PTM_MS)
-                row.permission = 0;
             if (ptm_watch_birth(row.owner.pid) == row.owner.birth_us) {
+                if (row.mono_ns - row.begin_ns > 240 * PTM_MS)
+                    row.foreground = PTM_FRONT_LATE;
+                row.focused = row.foreground == PTM_FRONT_TARGET;
                 if (!active.attempt)
                     active = row.owner;
                 if (ptm_window_offer(writer, &row, ++count))
@@ -276,6 +313,7 @@ typedef struct {
     ptm_service_trace trace;
     watch_run *run;
     pthread_t thread;
+    bool started;
 } service;
 
 static int channels(int pair[2]) {
@@ -433,8 +471,12 @@ static int start_service(service *s, watch_run *run, int role) {
     if (channels(s->sockets))
         return -1;
     long long queued = ptm_watch_time();
-    if (pthread_create(&s->thread, NULL, observe, s))
+    if (start_thread(1 + role, &s->thread, observe, s)) {
+        close(s->sockets[0]);
+        close(s->sockets[1]);
         return -1;
+    }
+    s->started = true;
     long long created = ptm_watch_time();
     exchange row = {.request = 1, .generation = 1, .sent_ns = queued};
     ptm_gate gate = ptm_gate_new(PTM_HANDSHAKE, 1, 1, queued, created, 0, 0);
@@ -656,6 +698,20 @@ static int close_reader(reader *r, int expected) {
 /* In the fixture domain use two kernel pipes and a separately opened
  * archive file. No live log reader, pulse or clock extension is called. */
 static int fixture_delivery(watch_run *run, int endpoint) {
+#ifdef PTM_FRONT_TEST
+    // The isolated data source can hold the main callback open while the
+    // normal transport path delivers its markers or an emergency control.
+    if (ptm_front_test_delivery()) {
+        for (int i = 0; i < 2; ++i) {
+            observation o = {.lane = i * 2, .raw_ns = ptm_watch_time(),
+                             .log = {.kind = PTM_LOG_FAULT, .ws = i, .pid = i ? 123 : 0,
+                                     .wall_ns = wall()}};
+            if (send(endpoint, &o, sizeof o, 0) != sizeof o)
+                return -1;
+        }
+        return 0;
+    }
+#endif
     reader lanes[3] = {0};
     int write_ends[2] = {-1, -1}, file = -1, rc = -1;
     char archive[160];
@@ -854,11 +910,11 @@ static void *observations(void *context) {
     }
     consumer c = {.run = run, .input = pair[0]};
     pthread_t thread;
-    int rc = pthread_create(&thread, NULL, consume, &c);
+    int rc = start_thread(6, &thread, consume, &c);
     if (!rc) {
         rc = run->fixture ? fixture_delivery(run, pair[1]) : live_delivery(run, pair[1]);
         atomic_store(&c.done, 1);
-        pthread_join(thread, NULL);
+        join_thread(thread);
     }
     close(pair[0]);
     close(pair[1]);
@@ -1048,8 +1104,12 @@ int ptm_watch_worker(const char *root) {
         !S_ISDIR(st.st_mode) || (st.st_mode & 077) || st.st_uid != getuid())
         return 73;
     int lock = open("watch/worker.lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB))
+    if (lock < 0)
         return 73;
+    if (flock(lock, LOCK_EX | LOCK_NB)) {
+        close(lock);
+        return 73;
+    }
     signal(SIGTERM, stop);
     signal(SIGINT, stop);
     signal(SIGPIPE, SIG_IGN);
@@ -1059,8 +1119,10 @@ int ptm_watch_worker(const char *root) {
                          .condition = PTM_WAITING,
                          .reason = "watch.starting"};
     strlcpy(snap.run, run.run, sizeof snap.run);
-    if (ptm_write_status(root, &snap))
+    if (ptm_write_status(root, &snap)) {
+        close(lock);
         return 74;
+    }
     int exclusive = -1;
     if (run.fixture) {
         run.ws = getpid() + 1;
@@ -1070,8 +1132,10 @@ int ptm_watch_worker(const char *root) {
             if (strcmp(snap.reason, "watch.output-busy")) {
                 fault(&run, "watch.output-busy", 0);
                 strlcpy(snap.reason, "watch.output-busy", sizeof snap.reason);
-                if (ptm_write_status(root, &snap))
+                if (ptm_write_status(root, &snap)) {
+                    close(lock);
                     return 74;
+                }
             }
             if (interrupted || !access("finish", F_OK) || time(NULL) >= run.until_s || getppid() == 1) {
                 close(lock);
@@ -1093,16 +1157,22 @@ int ptm_watch_worker(const char *root) {
     service helpers[SERVICES] = {0};
     int rc = 0;
     pid_t parent = getppid();
+    pthread_t transport, windows;
+    bool have_transport = false, have_windows = false;
     for (int i = 0; i < SERVICES; i++) {
         if (start_service(&helpers[i], &run, i)) {
             fault(&run, "watch.handshake", 0);
-            return 70;
+            rc = 70;
+            goto cleanup;
         }
     }
-    pthread_t transport, windows;
-    if (pthread_create(&transport, NULL, observations, &run) ||
-        pthread_create(&windows, NULL, observe_windows, &run))
-        return 70;
+    have_transport = !start_thread(4, &transport, observations, &run);
+    have_windows = have_transport && !start_thread(5, &windows, observe_windows, &run);
+    if (!have_windows) {
+        fault(&run, "watch.thread-start", 0);
+        rc = 70;
+        goto cleanup;
+    }
     ptm_readiness state = {0};
     ptm_conditions previous = {.swapouts = -1};
     long long started = ptm_watch_time(), next = started;
@@ -1170,15 +1240,24 @@ int ptm_watch_worker(const char *root) {
         }
         usleep(10000);
     }
+cleanup:
+    if (atomic_load(&loop_failure)) {
+        fault(&run, "watch.main-loop", 0);
+        rc = 70;
+    }
     snap.condition = atomic_load(&run.emergency) ? PTM_EMERGENCY : PTM_WAITING;
     strlcpy(snap.reason, rc ? "watch.interrupted" : "watch.closed", sizeof snap.reason);
     if (ptm_write_status(root, &snap))
         rc = 74;
     atomic_store(&run.stopping, 1);
-    pthread_join(transport, NULL);
-    pthread_join(windows, NULL);
+    if (have_transport)
+        join_thread(transport);
+    if (have_windows)
+        join_thread(windows);
     for (int i = 0; i < SERVICES; i++) {
-        pthread_join(helpers[i].thread, NULL);
+        if (!helpers[i].started)
+            continue;
+        join_thread(helpers[i].thread);
         close(helpers[i].sockets[0]);
         close(helpers[i].sockets[1]);
     }
@@ -1212,7 +1291,7 @@ int main(int argc, char **argv) {
                env.unlocked,env.low_power,env.thermal,env.pressure,env.swapouts,env.swap_bytes);
         return 0;
     }
-    return argc == 2 ? ptm_watch_worker(argv[1]) : 64;
+    return argc == 2 ? ptm_watch_main(argv[1]) : 64;
 }
 #endif
 

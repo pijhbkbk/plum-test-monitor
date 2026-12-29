@@ -1,4 +1,5 @@
 #include "watch.h"
+#include "front_sample.h"
 #include "window_io.h"
 #include "watch_internal.h"
 #include <errno.h>
@@ -177,6 +178,7 @@ int ptm_instance_lookup(sqlite3 *db, int id, ptm_instance *p) {
         if (run && !uuid_parse(run, parsed) && domain &&
             (!strcmp(domain, "metal_fixture") || !strcmp(domain, "godot_metal_ac_v1"))) {
             strlcpy(p->run, run, sizeof p->run);
+            p->front_schema = 0;
             p->attempt = sqlite3_column_int(q, 1);
             p->pid = sqlite3_column_int(q, 2);
             p->birth_us = sqlite3_column_int64(q, 3);
@@ -192,18 +194,48 @@ int ptm_instance_lookup(sqlite3 *db, int id, ptm_instance *p) {
     return rc;
 }
 
-#define WINDOW_FORMAT                                                                                  \
-    "{\"run\":\"%s\",\"attempt\":%d,\"fixture\":%d,\"pid\":%d,\"birth_us\":%lld,\"mono_ns\":%lld,"     \
-    "\"focused\":%d,\"permission\":%d,\"screen_ok\":%d,\"onscreen\":%d,\"window_id\":%d,"              \
-    "\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d,\"clock_dev\":%llu,\"clock_ino\":%llu}\n"
+// Version 2 adds an independent foreground observation. A late/unknown
+// foreground can be exported as failure evidence but cannot attest a window.
+static bool valid_fields(const ptm_observation *r) {
+    if ((r->focused != 0 && r->focused != 1) ||
+        (r->permission != 0 && r->permission != 1) ||
+        (r->display != 0 && r->display != 1) || r->onsite < 0)
+        return false;
+    if (!r->front_schema)
+        return true; // Original M3.1 shape.
+    return r->front_schema == 2 && r->front_seq && r->begin_ns > 0 &&
+           r->begin_ns <= r->mono_ns && r->foreground >= PTM_FRONT_LATE &&
+           r->foreground <= PTM_FRONT_TARGET && r->key_window == PTM_FRONT_UNKNOWN &&
+           (r->front_ns ? r->front_ns >= r->begin_ns && r->front_ns <= r->mono_ns
+                        : r->foreground < 0) &&
+           (r->foreground == PTM_FRONT_LATE) == (r->mono_ns - r->begin_ns > 240 * PTM_MS) &&
+           r->focused == (r->foreground == PTM_FRONT_TARGET);
+}
 
 int ptm_window_line(const ptm_observation *r, char *text, size_t cap) {
-    int len = snprintf(text, cap, WINDOW_FORMAT, r->owner.run, r->owner.attempt,
-                       r->owner.fixture, r->owner.pid, r->owner.birth_us, r->mono_ns, r->focused,
-                       r->permission, r->display, r->onsite, r->window_id, r->x, r->y, r->width,
-                       r->height, r->clock_device, r->clock_inode);
+    if (!valid_fields(r))
+        return -1;
+    char extra[256] = "";
+    if (r->front_schema) {
+        int n = snprintf(extra, sizeof extra,
+                         ",\"front_schema\":2,\"front_seq\":%u,\"begin_ns\":%lld,"
+                         "\"front_ns\":%lld,\"foreground\":%d,\"key_window\":%d",
+                         r->front_seq, r->begin_ns, r->front_ns, r->foreground, r->key_window);
+        if (n < 0 || (size_t)n >= sizeof extra)
+            return -1;
+    }
+    int len = snprintf(text, cap,
+                       "{\"run\":\"%s\",\"attempt\":%d,\"fixture\":%d,\"pid\":%d,\"birth_us\":%lld,"
+                       "\"mono_ns\":%lld,\"focused\":%d,\"permission\":%d,\"screen_ok\":%d,"
+                       "\"onscreen\":%d,\"window_id\":%d,\"x\":%d,\"y\":%d,"
+                       "\"width\":%d,\"height\":%d%s,\"clock_dev\":%llu,\"clock_ino\":%llu}\n",
+                       r->owner.run, r->owner.attempt, r->owner.fixture, r->owner.pid,
+                       r->owner.birth_us, r->mono_ns, r->focused, r->permission, r->display,
+                       r->onsite, r->window_id, r->x, r->y, r->width, r->height, extra,
+                       r->clock_device, r->clock_inode);
     return len > 0 && (size_t)len < cap ? len : -1;
 }
+
 int ptm_write_window(const char *root, const ptm_observation *r) {
     char path[PATH_MAX], text[640];
     if (snprintf(path, sizeof path, "%s/watch/windows/%d.jsonl", root, r->owner.attempt) >= PATH_MAX)
@@ -218,22 +250,78 @@ int ptm_write_window(const char *root, const ptm_observation *r) {
     return close(fd) || !ok ? -1 : 0;
 }
 
-static int decode(const char *line, const ptm_instance *id, ptm_observation *r) {
-    const char *format =
-        "{\"run\":\"%36[0-9a-f-]\",\"attempt\":%d,\"fixture\":%d,\"pid\":%d,\"birth_us\":%lld,\"mono_"
-        "ns\":%lld,"
-        "\"focused\":%d,\"permission\":%d,\"screen_ok\":%d,\"onscreen\":%d,\"window_id\":%d,"
-        "\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d,\"clock_dev\":%llu,\"clock_ino\":%llu}%n";
-    int n = 0;
-    if (sscanf(line, format, r->owner.run, &r->owner.attempt, &r->owner.fixture, &r->owner.pid,
-               &r->owner.birth_us, &r->mono_ns, &r->focused, &r->permission, &r->display, &r->onsite,
-               &r->window_id, &r->x, &r->y, &r->width, &r->height, &r->clock_device, &r->clock_inode,
-               &n) != 17 ||
-        strcmp(line + n, "\n") || strcmp(id->run, r->owner.run) || id->pid != r->owner.pid ||
-        id->attempt != r->owner.attempt || id->fixture != r->owner.fixture ||
-        id->birth_us != r->owner.birth_us || r->mono_ns < id->launch_ns || r->mono_ns > id->end_ns)
+// Parse only the exact integer vocabulary emitted above. Do not let a
+// narrowed integer, duplicate key or extra private field reach a projection.
+static bool number(const char **at, const char *key, long long low, long long high, long long *v) {
+    size_t n = strlen(key);
+    if (strncmp(*at, key, n))
+        return false;
+    const char *start = *at + n;
+    char *end;
+    errno = 0;
+    long long x = strtoll(start, &end, 10);
+    if (errno || end == start || x < low || x > high)
+        return false;
+    *at = end;
+    *v = x;
+    return true;
+}
+
+static int decode(const char *line, ptm_observation *r) {
+    int used = 0;
+    uuid_t uuid;
+    if (sscanf(line, "{\"run\":\"%36[0-9a-f-]\"%n", r->owner.run, &used) != 1 ||
+        !used || uuid_parse(r->owner.run, uuid))
         return -1;
-    return 0;
+    const char *at = line + used;
+    long long value;
+#define FIELD(key, member, low, high)                                    \
+    do {                                                                 \
+        if (!number(&at, ",\"" #key "\":", low, high, &value))           \
+            return -1;                                                   \
+        r->member = value;                                               \
+    } while (0)
+    FIELD(attempt, owner.attempt, 1, INT_MAX);
+    FIELD(fixture, owner.fixture, 0, 1);
+    FIELD(pid, owner.pid, 2, INT_MAX);
+    FIELD(birth_us, owner.birth_us, 1, LLONG_MAX);
+    FIELD(mono_ns, mono_ns, 1, LLONG_MAX);
+    FIELD(focused, focused, 0, 1);
+    FIELD(permission, permission, 0, 1);
+    FIELD(screen_ok, display, 0, 1);
+    FIELD(onscreen, onsite, 0, INT_MAX);
+    FIELD(window_id, window_id, INT_MIN, INT_MAX);
+    FIELD(x, x, INT_MIN, INT_MAX);
+    FIELD(y, y, INT_MIN, INT_MAX);
+    FIELD(width, width, INT_MIN, INT_MAX);
+    FIELD(height, height, INT_MIN, INT_MAX);
+    if (!strncmp(at, ",\"front_schema\":", sizeof ",\"front_schema\":" - 1)) {
+        FIELD(front_schema, front_schema, 2, 2);
+        FIELD(front_seq, front_seq, 1, UINT_MAX);
+        FIELD(begin_ns, begin_ns, 1, LLONG_MAX);
+        FIELD(front_ns, front_ns, 0, LLONG_MAX);
+        FIELD(foreground, foreground, PTM_FRONT_LATE, PTM_FRONT_TARGET);
+        FIELD(key_window, key_window, PTM_FRONT_UNKNOWN, PTM_FRONT_UNKNOWN);
+    }
+#undef FIELD
+    const char *keys[] = {",\"clock_dev\":", ",\"clock_ino\":"};
+    unsigned long long *fields[] = {&r->clock_device, &r->clock_inode};
+    for (int i = 0; i < 2; ++i) {
+        size_t n = strlen(keys[i]);
+        if (strncmp(at, keys[i], n))
+            return -1;
+        at += n;
+        char *end;
+        errno = 0;
+        *fields[i] = strtoull(at, &end, 10);
+        if (errno || end == at)
+            return -1;
+        at = end;
+    }
+    if (strcmp(at, "}\n"))
+        return -1;
+    char exact[640];
+    return ptm_window_line(r, exact, sizeof exact) > 0 && !strcmp(line, exact) ? 0 : -1;
 }
 
 char *ptm_public_windows(const char *root, int id, long long dev, long long ino, size_t *count) {
@@ -253,15 +341,13 @@ char *ptm_public_windows(const char *root, int id, long long dev, long long ino,
     FILE *out = open_memstream(&data, count);
     bool ok = out != NULL;
     while (ok && fgets(line,sizeof line,f)) {
-        char *tail = strstr(line,",\"clock_dev\":");
-        unsigned long long d=0, n=0;
-        int used=0;
-        if (!tail || sscanf(tail,",\"clock_dev\":%llu,\"clock_ino\":%llu}%n",&d,&n,&used)!=2 ||
-            !used || strcmp(tail+used,"\n") || strspn(line,"0123456789abcdefghijklmnopqrstuvwxyz_"
-                                                            "{}\":,-") != (size_t)(tail-line+used)) {
-            ok=false;
+        ptm_observation row = {0};
+        char *tail = strstr(line, ",\"clock_dev\":");
+        if (!tail || decode(line, &row) || row.owner.attempt != id) {
+            ok = false;
             break;
         }
+        unsigned long long d = row.clock_device, n = row.clock_inode;
         int status = !n && !d ? 0 : d==(unsigned long long)dev && n==(unsigned long long)ino &&
                                     dev && ino ? 1 : -1;
         *tail=0;
@@ -310,14 +396,23 @@ int ptm_verify_windows(const char *root, const ptm_instance *id, long long draw,
     ptm_window window = {.launch_ns = id->launch_ns};
     ptm_observation first = {0};
     long long previous = 0;
-    int mapped = 0;
+    int mapped = 0, schema = id->front_schema;
+    unsigned expected = 0;
     const char *error = NULL;
     while (fgets(line, sizeof line, file)) {
         ptm_observation r = {0};
-        if (decode(line, id, &r) || r.mono_ns <= previous) {
+        ++expected;
+        if (decode(line, &r) || strcmp(id->run, r.owner.run) || id->pid != r.owner.pid ||
+            id->attempt != r.owner.attempt || id->fixture != r.owner.fixture ||
+            id->birth_us != r.owner.birth_us || r.mono_ns < id->launch_ns ||
+            r.mono_ns > id->end_ns || r.mono_ns <= previous ||
+            ((schema || expected > 1) && schema != r.front_schema) ||
+            (r.front_schema && (r.front_seq != expected || r.begin_ns < id->launch_ns ||
+                                r.begin_ns <= previous))) {
             error = "window.stale-or-partial";
             break;
         }
+        schema = r.front_schema;
         if (r.clock_inode && r.clock_device) {
             if (clock_only && (synthetic_clock ? (r.clock_device != 1 || r.clock_inode != 1)
                                                : ((uint32_t)extension.st_dev != r.clock_device ||
@@ -336,7 +431,14 @@ int ptm_verify_windows(const char *root, const ptm_instance *id, long long draw,
                  (r.window_id != first.window_id || r.x != first.x || r.y != first.y ||
                   r.height != first.height || r.mono_ns - previous > 240 * PTM_MS)) ||
                 ptm_window_update(&window, r.mono_ns, true, false, true) != PTM_ACCEPT) {
-                error = "window.focus-or-geometry";
+                error = !r.front_schema                       ? "window.focus-or-geometry"
+                        : r.foreground == PTM_FRONT_LATE     ? "window.observation-late"
+                        : r.foreground == PTM_FRONT_UNKNOWN  ? "window.foreground-unknown"
+                        : r.permission != 1                  ? "window.permission-unavailable"
+                        : r.display != 1                     ? "window.display"
+                        : r.onsite != 1                      ? "window.visibility"
+                        : r.foreground != PTM_FRONT_TARGET   ? "window.foreground"
+                                                            : "window.geometry-or-gap";
                 break;
             }
             if (!first.window_id)
@@ -364,6 +466,20 @@ static int verify(const char *root, int attempt, int fixture, long long draw, co
     int rc = sqlite3_open_v2(path, &reader, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, NULL);
     if (!rc)
         rc = ptm_instance_lookup(reader, attempt, &owner);
+    if (!rc) {
+        sqlite3_stmt *q = NULL;
+        rc = sqlite3_prepare_v2(reader, "select value from run_facts where key='front_schema'",
+                                -1, &q, NULL);
+        if (rc == SQLITE_OK) {
+            int step = sqlite3_step(q);
+            if (step == SQLITE_ROW && sqlite3_column_bytes(q, 0) == 1 &&
+                !strcmp((const char *)sqlite3_column_text(q, 0), "2"))
+                owner.front_schema = 2;
+            else if (step != SQLITE_DONE)
+                rc = -1;
+        }
+        sqlite3_finalize(q);
+    }
     sqlite3_close(reader);
     if (rc || owner.fixture != fixture || owner.end_ns <= owner.launch_ns)
         return answer(1, "window.owner", why, cap);

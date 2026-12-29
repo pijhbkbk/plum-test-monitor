@@ -134,7 +134,9 @@ static bool append(const char *root, sqlite3 *reader, sink *s, const packet *p) 
     }
     char line[640];
     int n = ptm_window_line(r, line, sizeof line);
-    if (n <= 0 || !same_id(&s->owner, &r->owner) || p->number != s->rows + 1 || r->mono_ns <= s->last ||
+    if ((r->front_schema && (r->front_seq != p->number || r->begin_ns < r->owner.launch_ns ||
+                             r->begin_ns <= s->last)) ||
+        n <= 0 || !same_id(&s->owner, &r->owner) || p->number != s->rows + 1 || r->mono_ns <= s->last ||
         r->mono_ns < r->owner.launch_ns || r->owner.end_ns || s->bytes + n > 32 * 1024 * 1024 ||
         write(s->fd, line, n) != n)
         return false;
