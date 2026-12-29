@@ -198,6 +198,30 @@ class Lab:
         require((self.root/'cuts.zip').read_bytes()==original,'overwritten export')
         self.record('exclusive',existing_file_unchanged=True)
 
+    def single_frame_mutation(self):
+        # Use an independent, disposable, fully signed fixture. Preserve its
+        # original file and ledger. Substitute only a copy of one projection.
+        with self.run('changed','metal-fixture') as copy:
+            wait(lambda:(copy/'done').exists(),120)
+            require(read(copy/'status.json')['completed']==34,'mutation reference')
+        _,reference,_,_=self.archive(copy,'unchanged-reference')
+        require(sum(int(row['eligible']) for row in reference)==34,'baseline projection')
+        path=copy/'attempts/11/raw/steady.csv'
+        retained=self.private/'unchanged-steady.csv'
+        path.rename(retained)
+        try:
+            path.write_bytes(retained.read_bytes()+b'1,2\n')
+            meta,bad,_,_=self.archive(copy,'changed')
+            require(meta['assembly_state']==1 and sum(int(row['eligible']) for row in bad)==32 and
+                    bad[10]['reason']=='score.evidence.changed' and
+                    bad[10]['eligible']==bad[11]['eligible']=='0','post-seal replacement')
+            require(sql(copy,"select sum(eligible) from attempts where id in (11,12)")[0][0]==2,
+                    'ledger mutation')
+        finally:
+            retained.replace(path)
+        require(self.archive(copy,'restored-reference')[1]==reference,'unmodified fixture restored')
+        self.record('changed',ineligible=[11,12],source_unchanged=True)
+
     def metal(self):
         message=self.cmd('preview',src/'plans/metal.json',bad=True)
         require('7200' in message and '7495' in message and 'C Editor' in message and
@@ -250,16 +274,17 @@ class Lab:
             self.record(key,launches=len(a),initial=initial,final=final,receipts=markers,
                         qualified_engine=0,events=m['cutoff'])
             if key=='shape':
-                # A mutation belongs to an independent copy, never to a source run.
-                copy=self.private/'changed'
-                shutil.copytree(r,copy)
-                path=copy/'attempts/11/raw/steady.csv'
-                path.write_bytes(path.read_bytes()+b'1,2\n')
-                _,bad,_,_=self.archive(copy,'changed')
-                require(bad[10]['reason']=='score.evidence.changed' and
-                        bad[10]['eligible']==bad[11]['eligible']=='0','post-seal replacement')
-                require(sql(copy,"select sum(eligible) from attempts where id in (11,12)")[0][0]==2,'ledger mutation')
-                self.record('changed',ineligible=[11,12],source_unchanged=True)
+                # A copied tree necessarily has new clock inodes. This is a
+                # shared-provenance fault, not a single-frame mutation.
+                relocated=self.private/'relocated'
+                shutil.copytree(r,relocated)
+                copied,invalid,_,_=self.archive(relocated,'relocated')
+                require(copied['assembly_state']==-1 and copied['gaps']>0 and
+                        sum(int(row['eligible']) for row in invalid)==5 and
+                        all(row['reason']=='score.evidence.changed' for row in invalid[5:]),
+                        'relocated signed assembly was reused')
+                self.record('relocated',release_rejected=29,editor_preserved=5)
+                self.single_frame_mutation()
                 # Kill only this test's own in-flight export after mkstemp.
                 path=self.private/'cancelled.zip'
                 proc=subprocess.Popen([self.exe,'export',r,path,'all'],env=self.env,stdout=subprocess.DEVNULL)
