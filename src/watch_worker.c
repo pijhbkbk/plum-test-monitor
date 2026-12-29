@@ -1,5 +1,6 @@
 #include "watch.h"
 #include "watch_internal.h"
+#include "window_io.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
@@ -34,6 +35,7 @@ typedef struct {
     ptm_delivery markers;
 #ifdef PTM_WATCH_TEST
     unsigned preflight_delay_us;
+    atomic_llong test_request_start;
 #endif
 } watch_run;
 
@@ -195,74 +197,66 @@ static void *observe_windows(void *context) {
         return NULL;
     }
     sqlite3_busy_timeout(reader, 30);
-    int seen = 0, proved = 0;
+    ptm_window_writer *writer = ptm_window_start(run->root, &run->failed);
+    if (!writer) {
+        sqlite3_close(reader);
+        atomic_store(&run->failed, 1);
+        return NULL;
+    }
+    ptm_instance active = {0};
+    unsigned count = 0;
     unsigned long long dev = 0, ino = 0;
-    while (!atomic_load(&run->stopping)) {
+    while (!atomic_load(&run->stopping) && !atomic_load(&run->failed)) {
         ptm_observation row = {0};
-        if (!ptm_instance_lookup(reader, 0, &row.owner) &&
-            ptm_watch_birth(row.owner.pid) == row.owner.birth_us) {
-            atomic_store(&run->attempt, row.owner.attempt);
-            if (seen != row.owner.attempt) {
-                seen = row.owner.attempt;
-                dev = ino = 0;
+        bool live = !ptm_instance_lookup(reader, 0, &row.owner) && !row.owner.end_ns &&
+                    ptm_watch_birth(row.owner.pid) == row.owner.birth_us;
+        // Losing a lookup is not an EOF. Only the direct parent's recorded
+        // reap for the same owner lets the single producer enqueue the seal.
+        if (active.attempt && (!live || active.attempt != row.owner.attempt)) {
+            ptm_instance finished = {0};
+            if (!ptm_instance_lookup(reader, active.attempt, &finished) && finished.end_ns) {
+                if (ptm_window_end(writer, &finished, count))
+                    break;
+                active = (ptm_instance){0};
+                count = 0;
+            } else if (live) {
+                atomic_store(&run->failed, 1);
+                break;
             }
+        }
+        if (live) {
+            atomic_store(&run->attempt, row.owner.attempt);
+            if (!active.attempt)
+                dev = ino = 0;
             long long begin = ptm_watch_time();
             if (run->fixture) {
                 row.permission = row.display = row.onsite = row.focused = 1;
-                row.window_id = seen;
+                row.window_id = row.owner.attempt;
                 row.width = 640;
                 row.height = 400;
-                // Synthetic window, real mapping of the fixture's signed dylib.
-                if (!ino)
-                    ptm_watch_mapping(row.owner.pid, "libplum_clock.dylib", &dev, &ino);
             } else {
                 row.permission = atomic_load(&run->permission);
                 ptm_watch_desktop(&row);
-                if (!ino)
-                    ptm_watch_mapping(row.owner.pid, "libplum_clock.dylib", &dev, &ino);
             }
+            if (!ino)
+                ptm_watch_mapping(row.owner.pid, "libplum_clock.dylib", &dev, &ino);
             row.clock_device = dev;
             row.clock_inode = ino;
             row.mono_ns = ptm_watch_time();
             if (row.mono_ns - begin > 240 * PTM_MS)
                 row.permission = 0;
             if (ptm_watch_birth(row.owner.pid) == row.owner.birth_us) {
-                if (ptm_write_window(run->root, &row))
-                    atomic_store(&run->failed, 1);
-                else if (proved != seen && row.window_id > 0 && row.focused == 1 &&
-                         row.permission == 1 && row.display == 1 && row.onsite == 1 &&
-                         row.width == 640 && row.height >= 400 && row.height <= 460) {
-                    // Publish only a bounded early indication. The full record,
-                    // including gaps and owner continuity, is rechecked at EOF.
-                    sqlite3_stmt *q = NULL;
-                    if (sqlite3_prepare_v2(reader,
-                                           "select cast(detail as integer) from events where "
-                                           "kind='first-draw-read' and attempt=?",
-                                           -1, &q, NULL) == SQLITE_OK) {
-                        sqlite3_bind_int(q, 1, seen);
-                        if (sqlite3_step(q) == SQLITE_ROW) {
-                            long long draw = sqlite3_column_int64(q, 0);
-                            if (draw >= row.owner.launch_ns && row.mono_ns >= draw &&
-                                row.mono_ns - draw <= 8000000000LL) {
-                                char path[128];
-                                snprintf(path, sizeof path, "watch/window-ready-%d", seen);
-                                int fd = open(
-                                    path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-                                if (fd >= 0) {
-                                    close(fd);
-                                    proved = seen;
-                                }
-                            }
-                        }
-                    }
-                    sqlite3_finalize(q);
-                }
+                if (!active.attempt)
+                    active = row.owner;
+                if (ptm_window_offer(writer, &row, ++count))
+                    break;
             }
-        } else {
+        } else
             atomic_store(&run->attempt, 0);
-        }
         usleep(50000);
     }
+    if (ptm_window_stop(writer))
+        fault(run, "watch.window-write-or-drain", 0);
     sqlite3_close(reader);
     return NULL;
 }
@@ -315,8 +309,10 @@ static void preflight(watch_run *run) {
         ++gen;
         ptm_gate gate = ptm_gate_new(PTM_REQUEST, gen, gen, start, 0, 0, 0);
 #ifdef PTM_WATCH_TEST
-        if (run->fixture && run->preflight_delay_us)
+        if (run->fixture && run->preflight_delay_us) {
+            atomic_store(&run->test_request_start, start);
             usleep(run->preflight_delay_us);
+        }
 #endif
         int granted = run->fixture ? 1 : ptm_screen_permission();
         long long end = ptm_watch_time();
@@ -1300,10 +1296,13 @@ int ptm_watch_channel_test(const char *root) {
     puts("watch.output competing and wrong-directory lock refused, released and reacquired");
     watch_run late = {.fixture = 1, .preflight_delay_us = 265000};
     service permission;
+    long long before = ptm_watch_time();
     if (start_service(&permission, &late, PERMISSION))
         return 15;
-    long long before = ptm_watch_time();
-    if (permission_current(&late, before))
+    // Reproduce the handshake log write outlasting the start of the
+    // independent query. Measure its own timestamps, not the residual wait.
+    usleep(80000);
+    if (permission_current(&late, ptm_watch_time()))
         return 16;
     while (!atomic_load(&late.permission_ns) && ptm_watch_time() - before < PTM_SECOND)
         usleep(1000);
@@ -1312,10 +1311,12 @@ int ptm_watch_channel_test(const char *root) {
     pthread_join(permission.thread, NULL);
     close(permission.sockets[0]);
     close(permission.sockets[1]);
-    if (after - before < 240 * PTM_MS || !atomic_load(&late.permission_ns) ||
-        permission_current(&late, after))
+    long long sent = atomic_load(&late.test_request_start);
+    long long end = atomic_load(&late.permission_ns);
+    if (after - before < 240 * PTM_MS || sent < before || end - sent < 240 * PTM_MS ||
+        after < end || permission_current(&late, after))
         return 17;
-    printf("watch.permission long preflight elapsed_ns=%lld late result rejected\n", after - before);
+    printf("watch.permission long preflight elapsed_ns=%lld late result rejected\n", end - sent);
     int pair[2];
     if (channels(pair))
         return 7;

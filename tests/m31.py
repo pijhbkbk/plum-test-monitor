@@ -456,7 +456,8 @@ class Regression(Lab):
             ("identity","assembly/identity.json"),
             ("export-origin",f"attempts/{seal['export_attempt']}/metal-result.json"),
             ("frame-identity","attempts/12/metal-result.json"),
-            ("clock-record","watch/windows/12.jsonl")]:
+            ("clock-record","watch/windows/12.jsonl"),
+            ("drain","watch/windows/12.drain.json")]:
             file=r/path
             retained=self.private/("retained-"+key)
             before=sha(file)
@@ -465,7 +466,7 @@ class Regression(Lab):
                 file.write_bytes(retained.read_bytes()+b"x")
                 _,data,_,_=self.archive(r,"changed-"+key)
                 eligible=[a for a in data if a["eligible"]=="1" and a["pair_id"]]
-                expect=22 if key in ("clock-record","frame-identity") else 0
+                expect=22 if key in ("clock-record","frame-identity","drain") else 0
                 require(len(eligible)==expect and all(a["eligible"]=="0" for a in data
                         if a["id"] in ["12","13"]), "invalidated "+key)
                 require(sql(r,"select sum(eligible) from attempts where pair_id is not null")==[(24,)],
@@ -475,7 +476,7 @@ class Regression(Lab):
             require(sha(file)==before,"source retention")
         _,attempts,_,_=self.archive(r,"unchanged")
         require(sum(a["eligible"]=="1" and bool(a["pair_id"]) for a in attempts)==24,"restore")
-        self.record("I06",changed=9,original_arms=24)
+        self.record("I06",changed=10,original_arms=24)
 
     def complete(self):
         self.previews()

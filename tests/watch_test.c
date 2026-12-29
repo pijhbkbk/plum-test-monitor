@@ -1,5 +1,6 @@
 #include "watch.h"
 #include "watch_internal.h"
+#include "window_io.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
@@ -158,12 +159,15 @@ static void windows(const char *root, const char *run) {
     sample.clock_inode = st.st_ino;
     REQUIRE(!ptm_write_window(root,&sample));
     REQUIRE(!ptm_verify_windows(root,&instance,0,current,why,sizeof why));
-    REQUIRE(ptm_verify_windows(root,&instance,0,old,why,sizeof why) && !strcmp(why,"clock.mismatch"));
+    REQUIRE(ptm_verify_windows(root, &instance, 0, old, why, sizeof why) &&
+            !strcmp(why, "clock.mismatch"));
     sample.owner.attempt = instance.attempt = 7;
     sample.clock_inode = sample.clock_device = 0;
-    REQUIRE(!ptm_write_window(root,&sample));
-    REQUIRE(ptm_verify_windows(root,&instance,0,current,why,sizeof why) && !strcmp(why,"clock.unobserved"));
-    puts("I02 identical clock bytes: runtime inode accepted, source inode and missing mapping rejected");
+    REQUIRE(!ptm_write_window(root, &sample));
+    REQUIRE(ptm_verify_windows(root, &instance, 0, current, why, sizeof why) &&
+            !strcmp(why, "clock.unobserved"));
+    puts(
+        "I02 identical clock bytes: runtime inode accepted, source inode and missing mapping rejected");
     puts("watch.window pre-focus wait, 20s + 8s inclusive, +1ns rejected, late focus and owner "
          "mismatch rejected");
 }
@@ -240,6 +244,125 @@ static void worker(const char *self, const char *root, const char *run) {
          "health held");
 }
 
+static void queue_cases(const char *root, const char *run) {
+    char path[PATH_MAX], why[160];
+    sqlite3 *db = NULL;
+    REQUIRE(snprintf(path, sizeof path, "%s/ledger.sqlite", root) < PATH_MAX);
+    REQUIRE(sqlite3_open(path, &db) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(db, "create table if not exists events(attempt integer,kind text,detail text)",
+                         NULL, NULL, NULL) == SQLITE_OK);
+    REQUIRE(!sqlite3_close(db));
+    atomic_int failed = 0;
+    ptm_observation sample = {.owner = {.attempt = 51,
+                                        .fixture = 1,
+                                        .pid = 401,
+                                        .birth_us = 411,
+                                        .launch_ns = ptm_watch_time()},
+                              .permission = 1,
+                              .display = 1,
+                              .onsite = 1,
+                              .focused = 1,
+                              .window_id = 11,
+                              .width = 640,
+                              .height = 400,
+                              .clock_device = 1,
+                              .clock_inode = 1};
+    strlcpy(sample.owner.run, run, sizeof sample.owner.run);
+    // Synchronous control: a blocking persistence call in the observer
+    // puts the 420ms stall on the cadence path and must fail the old gate.
+    sample.owner.attempt = 50;
+    sample.mono_ns = sample.owner.launch_ns;
+    REQUIRE(!ptm_write_window(root, &sample));
+    usleep(420000);
+    sample.mono_ns=ptm_watch_time();
+    REQUIRE(!ptm_write_window(root,&sample));
+    sample.owner.end_ns=ptm_watch_time();
+    REQUIRE(ptm_verify_windows(root,&sample.owner,sample.owner.launch_ns,NULL,why,sizeof why));
+    sample.owner.attempt=51;
+    sample.owner.launch_ns=ptm_watch_time();
+    sample.owner.end_ns=0;
+    ptm_window_writer *w=ptm_window_start(root,&failed);
+    REQUIRE(w);
+    ptm_window_test_delay(w,420000);
+    long long draw=sample.owner.launch_ns;
+    for(int i=1;i<=9;i++){
+        sample.mono_ns=ptm_watch_time();
+        REQUIRE(!ptm_window_offer(w,&sample,i));
+        usleep(50000);
+    }
+    sample.owner.end_ns=ptm_watch_time();
+    REQUIRE(!ptm_window_end(w,&sample.owner,9));
+    REQUIRE(!ptm_window_drained(root,&sample.owner,1,why,sizeof why));
+    REQUIRE(!ptm_window_stop(w) && !atomic_load(&failed));
+    REQUIRE(!ptm_verify_windows(root,&sample.owner,draw,NULL,why,sizeof why));
+    REQUIRE(snprintf(path,sizeof path,"%s/watch/windows/51.drain.json",root)<PATH_MAX);
+    FILE *f=fopen(path,"r");char receipt[800];
+    REQUIRE(f && fgets(receipt,sizeof receipt,f) && !fclose(f));
+    const char *peak=strstr(receipt,"\"peak\":");
+    const char *delay=strstr(receipt,"\"max_write_lag_ns\":");
+    REQUIRE(peak && delay && atoi(peak+7)>1 && atoll(delay+19)>=400000000);
+    printf("window-queue delayed writer: %s",receipt);
+    sample.owner.birth_us++;
+    REQUIRE(ptm_window_drained(root,&sample.owner,0,why,sizeof why));
+    sample.owner.birth_us--;
+    REQUIRE(snprintf(path,sizeof path,"%s/watch/windows/51.jsonl",root)<PATH_MAX && !truncate(path,20));
+    REQUIRE(ptm_window_drained(root,&sample.owner,0,why,sizeof why));
+
+    // Honest late observation: async persistence cannot cure a real cadence gap.
+    sample.owner.attempt=52;
+    sample.owner.end_ns=0;
+    sample.owner.launch_ns=ptm_watch_time();
+    w=ptm_window_start(root,&failed);
+    REQUIRE(w);
+    sample.mono_ns=ptm_watch_time();
+    REQUIRE(!ptm_window_offer(w,&sample,1));
+    usleep(270000);
+    sample.mono_ns=ptm_watch_time();
+    REQUIRE(!ptm_window_offer(w,&sample,2));
+    sample.owner.end_ns=ptm_watch_time();
+    REQUIRE(!ptm_window_end(w,&sample.owner,2));
+    REQUIRE(!ptm_window_stop(w));
+    REQUIRE(!ptm_window_drained(root,&sample.owner,0,why,sizeof why));
+    REQUIRE(ptm_verify_windows(root,&sample.owner,sample.owner.launch_ns,NULL,why,sizeof why));
+
+    // An occupied path, queue exhaustion, torn channel, missing packet,
+    // end marker from a different instance and late flush can never publish.
+    for(int fault=0;fault<6;fault++){
+        atomic_store(&failed,0);
+        sample.owner.attempt=53+fault;
+        sample.owner.end_ns=0;
+        sample.owner.launch_ns=ptm_watch_time()-(fault==5?2000000000LL:0);
+        sample.mono_ns=sample.owner.launch_ns+1;
+        if(!fault){
+            REQUIRE(snprintf(path,sizeof path,"%s/watch/windows/53.jsonl",root)<PATH_MAX);
+            int owned=open(path,O_CREAT|O_EXCL|O_WRONLY,0600);
+            REQUIRE(owned>=0 && !close(owned));
+        }
+        w=ptm_window_start(root,&failed);
+        REQUIRE(w);
+        if(fault==1)ptm_window_test_delay(w,250000);
+        REQUIRE(!ptm_window_offer(w,&sample,1));
+        if(fault==1){
+            unsigned i=2;
+            for(;i<PTM_WINDOW_SLOTS+4;i++){
+                ++sample.mono_ns;
+                if(ptm_window_offer(w,&sample,i))break;
+            }
+            REQUIRE(i>=PTM_WINDOW_SLOTS+1 && i<=PTM_WINDOW_SLOTS+2);
+        }
+        if(fault==4)sample.owner.birth_us++;
+        sample.owner.end_ns=sample.mono_ns+1000;
+        if(fault!=1 && fault!=2) {
+            int rc=ptm_window_end(w,&sample.owner,fault==3?2:1);
+            REQUIRE(!rc||atomic_load(&failed));
+        }
+        REQUIRE(ptm_window_stop(w) && atomic_load(&failed));
+        REQUIRE(ptm_window_drained(root,&sample.owner,0,why,sizeof why));
+    }
+    puts("window-queue: overflow, I/O failure, partial close, dropped row, wrong owner, "
+         "late flush, altered file, late observation and stale generation all rejected");
+}
+
 int main(int argc, char **argv) {
     umask(077);
     if (argc == 3 && !strcmp(argv[1], "--isolated"))
@@ -260,6 +383,7 @@ int main(int argc, char **argv) {
     REQUIRE(!ptm_watch_channel_test(root));
     REQUIRE(!mkdir("watch/windows", 0700));
     windows(root, run);
+    queue_cases(root,run);
     ptm_conditions host;
     ptm_watch_environment(&host);
     REQUIRE(host.ws > 1 && host.ws_birth > 0 && host.swapouts >= 0);

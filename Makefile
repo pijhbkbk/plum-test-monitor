@@ -16,8 +16,8 @@ export TMPDIR := $(OUT)/tmp
 export CLANG_MODULE_CACHE_PATH := $(OUT)/modules
 XML := -I$(shell xcrun --sdk macosx --show-sdk-path)/usr/include/libxml2
 METAL_LIBS := -lxml2 -framework CoreFoundation -framework Security -framework CoreGraphics -framework ImageIO
-WATCH := src/watch_worker.c src/watch_bridge.m src/watch.c src/adapter.c -framework AppKit -framework CoreGraphics -framework CoreFoundation -framework IOKit -lsqlite3
-CORE := src/bundle.c src/assembly.c src/metal.c src/score.c src/pairs.c src/watch.c src/vault.c src/common.c src/plan.c src/main.c src/host.c src/executor.c src/streams.c src/adapter.c
+WATCH := src/watch_worker.c src/watch_bridge.m src/watch.c src/window_io.c src/adapter.c -framework AppKit -framework CoreGraphics -framework CoreFoundation -framework IOKit -lsqlite3
+CORE := src/bundle.c src/assembly.c src/metal.c src/score.c src/pairs.c src/watch.c src/window_io.c src/vault.c src/common.c src/plan.c src/main.c src/host.c src/executor.c src/streams.c src/adapter.c
 EXPORT := src/export.c
 METRICS := src/metrics.c src/metrics_bridge.m -framework AppKit -framework CoreGraphics -framework IOKit -framework CoreFoundation
 .PHONY: debug release helpers package verify test test-integration test-replay
@@ -59,7 +59,7 @@ test:
 	$(CC) $(FLAGS) -fobjc-arc -DPTM_WATCH_TEST tests/watch_test.c $(WATCH) -o "$(B)/watch-test"
 	"$(B)/watch-test" "$(RESULT)" > "$(RESULT)/watch.log"
 	python3 -IB tools/score_audit.py --unit "$(RESULT)/score" > "$(RESULT)/score-audit.json"
-	$(CC) $(FLAGS) $(XML) -DPTM_METAL_UNIT tests/metal_test.c src/assembly.c src/bundle.c tests/metal_fixture.c tests/score_fixture.c src/common.c src/adapter.c src/watch.c src/score.c $(METAL_LIBS) -lz -lsqlite3 -o "$(B)/metal-test"
+	$(CC) $(FLAGS) $(XML) -DPTM_METAL_UNIT tests/metal_test.c src/assembly.c src/bundle.c tests/metal_fixture.c tests/score_fixture.c src/common.c src/adapter.c src/watch.c src/window_io.c src/score.c $(METAL_LIBS) -lz -lsqlite3 -o "$(B)/metal-test"
 	"$(B)/metal-test" "$(CURDIR)/plans" "$(RESULT)/metal-unit" > "$(RESULT)/metal.log"
 	@for f in core metrics protocol vault score watch metal; do tail -1 "$(RESULT)/$$f.log"; done
 test-integration:

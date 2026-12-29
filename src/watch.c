@@ -1,4 +1,5 @@
 #include "watch.h"
+#include "window_io.h"
 #include "watch_internal.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -196,15 +197,19 @@ int ptm_instance_lookup(sqlite3 *db, int id, ptm_instance *p) {
     "\"focused\":%d,\"permission\":%d,\"screen_ok\":%d,\"onscreen\":%d,\"window_id\":%d,"              \
     "\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d,\"clock_dev\":%llu,\"clock_ino\":%llu}\n"
 
+int ptm_window_line(const ptm_observation *r, char *text, size_t cap) {
+    int len = snprintf(text, cap, WINDOW_FORMAT, r->owner.run, r->owner.attempt,
+                       r->owner.fixture, r->owner.pid, r->owner.birth_us, r->mono_ns, r->focused,
+                       r->permission, r->display, r->onsite, r->window_id, r->x, r->y, r->width,
+                       r->height, r->clock_device, r->clock_inode);
+    return len > 0 && (size_t)len < cap ? len : -1;
+}
 int ptm_write_window(const char *root, const ptm_observation *r) {
     char path[PATH_MAX], text[640];
     if (snprintf(path, sizeof path, "%s/watch/windows/%d.jsonl", root, r->owner.attempt) >= PATH_MAX)
         return -1;
-    int len = snprintf(text, sizeof text, WINDOW_FORMAT, r->owner.run, r->owner.attempt,
-                       r->owner.fixture, r->owner.pid, r->owner.birth_us, r->mono_ns, r->focused,
-                       r->permission, r->display, r->onsite, r->window_id, r->x, r->y, r->width,
-                       r->height, r->clock_device, r->clock_inode);
-    if (len <= 0 || len >= (int)sizeof text)
+    int len = ptm_window_line(r, text, sizeof text);
+    if (len <= 0)
         return -1;
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0)
@@ -362,6 +367,8 @@ static int verify(const char *root, int attempt, int fixture, long long draw, co
     sqlite3_close(reader);
     if (rc || owner.fixture != fixture || owner.end_ns <= owner.launch_ns)
         return answer(1, "window.owner", why, cap);
+    if (ptm_window_drained(root, &owner, 0, why, cap))
+        return 1;
     return ptm_verify_windows(root, &owner, draw, clock, why, cap);
 }
 

@@ -8,6 +8,7 @@
 // BEFORE the exclusive rename can authorize recovery of an unpublished pair.
 void ptm_assembly_schema(void) {
     ptm_sql("update control set protocol=3;"
+            "insert into run_facts values('window_queue','1');"
             "create table assembly_jobs(job integer primary key, state text not null, "
             "supervisor integer,birth integer,boot text,started_ns integer,finished_ns integer,"
             "reason text,sha text,private_sha text,origin integer,proof text,pck text);"
@@ -478,7 +479,10 @@ bool ptm_receipt_binding(sqlite3 *sql, const char *root, int id, const ptm_assem
     if (!r || n < 2 || !SAME(body + n - 2, "}\n"))
         return false;
     size_t count = 0;
-    char windows[PATH_MAX], original[65], projected[65];
+    char windows[PATH_MAX], original[65], projected[65], drain[65];
+    if (snprintf(windows,sizeof windows,"%s/watch/windows/%d.drain.json",root,id)>=PATH_MAX ||
+        !ptm_hash(windows,drain))
+        return false;
     if (snprintf(windows, sizeof windows, "%s/watch/windows/%d.jsonl", root, id) >= PATH_MAX ||
         !ptm_hash(windows, original))
         return false;
@@ -495,9 +499,10 @@ bool ptm_receipt_binding(sqlite3 *sql, const char *root, int id, const ptm_assem
                          ",\"assembly_sha256\":\"%s\",\"export_attempt\":%d,"
                          "\"pck_sha256\":\"%s\",\"launch_image_sha256\":\"%s\","
                          "\"role\":\"%c\",\"pack_open_observed\":false,"
-                         "\"windows_sha256\":\"%s\",\"public_windows_sha256\":\"%s\"}\n",
+                         "\"windows_sha256\":\"%s\",\"public_windows_sha256\":\"%s\","
+                         "\"drain_sha256\":\"%s\"}\n",
                          a->sha, a->origin.attempt, a->origin.pack, r->launch_sha, r->role, original,
-                         projected);
+                         projected,drain);
     return extra > 0 && (size_t)extra < cap - n;
 }
 bool ptm_bound_evidence(sqlite3 *sql, const char *root, int id, const ptm_assembly *a) {
@@ -520,9 +525,12 @@ bool ptm_bound_evidence(sqlite3 *sql, const char *root, int id, const ptm_assemb
         !exact_file(file, pin))
         return false;
     char *b = ptm_read(file, 8192, NULL);
-    char raw[PATH_MAX], asset[65], score[65] = "", stdout_hash[65], win[65];
+    char raw[PATH_MAX], asset[65], score[65] = "", stdout_hash[65], win[65], drain[65]="";
+    bool required=row(sql,sqlite3_mprintf("select 1 from run_facts where key='window_queue'"),NULL,0);
     bool ok =
-        b && snprintf(file, sizeof file, "%s/watch/windows/%d.jsonl", root, id) < PATH_MAX &&
+        b && (!required || (snprintf(file,sizeof file,"%s/watch/windows/%d.drain.json",root,id)<PATH_MAX &&
+                           ptm_hash(file,drain) && exact_file(file,drain))) &&
+        snprintf(file, sizeof file, "%s/watch/windows/%d.jsonl", root, id) < PATH_MAX &&
         ptm_hash(file, win) && join_path(raw, dir, "raw") && join_path(file, raw, "run.json") &&
         ptm_hash(file, asset) && join_path(file, dir, "stdout.log") && ptm_hash(file, stdout_hash) &&
         (row(sql,
@@ -540,9 +548,9 @@ bool ptm_bound_evidence(sqlite3 *sql, const char *root, int id, const ptm_assemb
                 "body->>'assembly_sha256'=%Q "
                 "and body->>'pck_sha256'=%Q and body->>'export_attempt'=%d and "
                 "body->>'asset_sha256'=%Q and body->>'score_sha256'=%Q and body->>'stdout_sha256'=%Q "
-                "and body->>'windows_sha256'=%Q",
+                "and body->>'windows_sha256'=%Q and coalesce(body->>'drain_sha256','')=%Q",
                 b, id, a->origin.run, r->role, r->launch_sha, a->sha, a->origin.pack, a->origin.attempt,
-                asset, score, stdout_hash, win),
+                asset, score, stdout_hash, win,drain),
             NULL, 0);
     free(b);
     return ok;

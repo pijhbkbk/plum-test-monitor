@@ -1,5 +1,6 @@
 #include "metal.h"
 #include "assembly.h"
+#include "window_io.h"
 #include "ptm.h"
 #include "score.h"
 #include "watch.h"
@@ -1796,7 +1797,13 @@ static int verify(context *c) {
 }
 int ptm_metal_verify(const char *run, int id, int fixture, char *why, size_t cap) {
     context c;
-    int result = open_instance(&c, run, id, fixture, why, cap) ? verify(&c) : 2;
+    int result = 2;
+    if (open_instance(&c, run, id, fixture, why, cap)) {
+        ptm_instance owner = {0};
+        if (!c.runtime || (!ptm_instance_lookup(c.sql,id,&owner) &&
+                           !ptm_window_drained(run,&owner,1,why,cap)))
+            result = verify(&c);
+    }
     sqlite3_close(c.sql);
     return result;
 }

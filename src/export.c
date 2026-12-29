@@ -176,6 +176,16 @@ static void metal_evidence(int id) {
         free(windows);
     } else if (!access(src,F_OK))
         gap(id,-1,0,-1,"windows-unavailable");
+    if (ptm_int("select protocol=3 from control") &&
+        ptm_int("select count(*) from runtime_bindings b join chosen c on b.attempt=c.id "
+                "where c.id=%d and c.arm_ok=1 and exists(select 1 from run_facts "
+                "where key='window_queue')",id)) {
+        snprintf(src,sizeof src,"watch/windows/%d.drain.json",id);
+        char *drain=ptm_read(src,1024,&count);
+        CHECK(drain && count>0 && !memchr(drain,0,count));
+        entry(src,drain,count);
+        free(drain);
+    }
     const char *names[] = {"run.json", "steady.csv", "events.csv", NULL};
     for (int i = 0; names[i]; i++) {
         snprintf(src, sizeof src, "attempts/%d/raw/%s", id, names[i]);
@@ -631,7 +641,9 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
                      "collected') from control",
                      os, scope, from_ns, until_ns, cutoff, private_data, missing, legacy ? 1 : 2);
         if (m31)
-            manifest = ptm_text("select json_set(%Q,'$.protocol',3,'$.assembly_state',%d,"
+            manifest = ptm_text("select json_set(%Q,'$.protocol',3,'$.window_queue',"
+                                "exists(select 1 from run_facts where key='window_queue'),"
+                                "'$.assembly_state',%d,"
                                 "'$.assembly_sha256',%Q)", manifest, assembly_state,
                                 assembly_state == 1 ? assembly.sha : NULL);
         entry("manifest.json", manifest, strlen(manifest));

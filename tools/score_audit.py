@@ -431,7 +431,25 @@ def verify_assembly(directory, manifest, steps, attempts, events):
         need(sha(wf) == item["windows_sha256" if manifest["private"] else "public_windows_sha256"],
              "window evidence changed")
         mapped = False
-        for line in wf.read_bytes().splitlines():
+        window_lines = wf.read_bytes().splitlines()
+        if manifest.get("window_queue") or "drain_sha256" in item:
+            label = directory/"watch/windows"/(i+".drain.json")
+            drain = load(label)
+            need(sha(label) == item["drain_sha256"] and drain["schema"] == 1 and
+                 drain["run"] == app["run_id"] and drain["fixture"] == int(fixture) and
+                 drain["attempt"] == int(i) and drain["pid"] == int(r["pid"]) and
+                 drain["birth_us"] == int(r["birth"]) and
+                 drain["reaped_ns"] == int(r["reaped_ns"]) and
+                 drain["sha256"] == item["windows_sha256"] and drain["rows"] == len(window_lines)
+                 and 0 < drain["peak"] <= 128 and drain["max_write_lag_ns"] >= 0 and
+                 0 <= drain["flushed_ns"] - drain["reaped_ns"] <= (1 if fixture else 30)*10**9,
+                 "missing or invalid window drain")
+            need(bool(window_lines) and json.loads(window_lines[-1])["mono_ns"] == drain["last_ns"]
+                 and drain["last_ns"] <= drain["reaped_ns"] and
+                 (not manifest["private"] or drain["bytes"] == wf.stat().st_size), "window tail")
+            if complete:
+                need(drain["launch_ns"] == e["mono_ns"],"window launch identity")
+        for line in window_lines:
             w = json.loads(line,object_pairs_hook=parse_object)
             need(w["pid"] == int(r["pid"]) and w["attempt"] == int(i) and
                  w["birth_us"] == int(r["birth"]) and w["run"] == app["run_id"] and
