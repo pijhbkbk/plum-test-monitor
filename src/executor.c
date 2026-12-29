@@ -107,6 +107,7 @@ static void commands(void) {
 typedef struct {
     int id, generation, verdict;
     i64 runtime;
+    ptm_smoke_note smoke;
     char proof[65], checkpoint[64], detail[256];
 } observation;
 
@@ -142,7 +143,7 @@ static observation verify_next(void) {
                 metal_plan, id)) {
         if (metal_plan) {
             char why[4096] = {0};
-            obs.verdict = ptm_metal_verify(home, id, simulated, why, sizeof why);
+            obs.verdict = ptm_metal_verify_noted(home, id, simulated, why, sizeof why, &obs.smoke);
             if (!obs.verdict && !ptm_assembly_pair(id)) {
                 strlcpy(why, "pair.assembly.evidence", sizeof why);
                 obs.verdict = 2;
@@ -236,12 +237,34 @@ static void settle(const observation *obs) {
                                 : !strncmp(reason, "proof.", 6) ? "verifier"
                                                                 : "host";
         const char *evidence = obs->checkpoint;
+        const char *signature = reason;
+        bool noted = metal_plan && raw == 256 && !*cause && SAME(reason, "target.exit.1") &&
+                     (obs->smoke.kind == PTM_SMOKE_DRAW_MISMATCH ||
+                      obs->smoke.kind == PTM_SMOKE_FOCUS_DRIFT);
+        if (noted)
+            signature = obs->smoke.kind == PTM_SMOKE_DRAW_MISMATCH
+                            ? "scene.draw_mismatch" : "scene.window_drift.focus";
         ptm_sql("insert into failure_signatures select "
                 "%d,run,s.id,s.unit,coalesce(s.spec->>'side',''),coalesce(s.spec->>'mode',''),coalesce("
-                "s.spec->>'stage',s.id),%Q,%Q,%Q,%Q,'symptom-only' from steps s,control where s.id=%Q",
-                id, evidence, component, reason, reason, point);
+                "s.spec->>'stage',s.id),%Q,%Q,%Q,%Q,%Q from steps s,control where s.id=%Q",
+                id, evidence, component, reason, signature,
+                noted ? "scene-prefix" : "symptom-only", point);
+        /* Retain the approved retry ceiling on the process symptom. Count
+         * more specific scene observations separately, never as votes for a cause. */
+        if (noted) {
+            int n = ptm_int("select count(*) from failure_signatures where point=%Q and checkpoint=%Q "
+                            "and component=%Q and signature=%Q and attempt>coalesce((select max(id) "
+                            "from attempts where point=%Q and result='已完成'),0)",
+                            point, evidence, component, signature, point);
+            ptm_event(id, "scene-observation",
+                      ptm_text("select json_object('symptom',%Q,'scene_signature',%Q,'scene_count',%d,"
+                               "'last_frame',%d,'end_focus_lost',%d,'window_rejected',%d,"
+                               "'window_reason',%Q,'eligible',0,'retry_basis','process-symptom')",
+                               reason, signature, n, obs->smoke.last_frame, obs->smoke.end_focus_lost,
+                               obs->smoke.window_rejected, obs->smoke.window_reason));
+        }
         count = ptm_int("select count(*) from failure_signatures where point=%Q and checkpoint=%Q and "
-                        "component=%Q and signature=%Q and attempt>coalesce((select max(id) from "
+                        "component=%Q and symptom=%Q and attempt>coalesce((select max(id) from "
                         "attempts where point=%Q and result='已完成'),0)",
                         point, evidence, component, reason, point);
         if (count >= 3)

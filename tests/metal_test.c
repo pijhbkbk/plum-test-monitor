@@ -202,6 +202,7 @@ static void negative_frames(const char *root) {
     sqlite3_close(c.sql);
 }
 
+#include "smoke_prefix_test.h"
 int main(int argc, char **argv) {
     if (argc != 3)
         return 2;
@@ -212,6 +213,7 @@ int main(int argc, char **argv) {
     test_plan(argv[1]);
     strict_identity();
     negative_frames(root);
+    smoke_diagnostics(root);
     files(root);
     printf("metal unit checks=%d active_engine_processes_started=0 live_results=NOT_RUN\n", checks);
     return 0;

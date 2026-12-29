@@ -381,6 +381,31 @@ static void samples(void) {
         gap(0, -1, 0, -1, "samples-unavailable");
     add("samples.csv", &b);
 }
+// Restrict the explanation to the selected event prefix. Historical failures
+// without corroboration stay unknown. Smoke checks never contribute scores.
+static void smoke_report(void) {
+    const char *query =
+        "select a.id,coalesce(nullif(a.reason,''),'NA') process_symptom,"
+        "coalesce(e.detail->>'scene_signature','NA') scene,"
+        "case when e.seq is not null then e.detail->>'window_reason' "
+        "when a.arm_ok=1 then 'verified' else 'NA' end window_status,0 scored "
+        "from chosen a left join selected e on e.attempt=a.id and e.kind='scene-observation' "
+        "where a.point like 'smoke-%' and a.phase='committed' order by a.id";
+    table("smoke-observations.csv", query, 0);
+    sqlite3_stmt *stmt = NULL;
+    CHECK(sqlite3_prepare_v2(db, query, -1, &stmt, NULL) == SQLITE_OK);
+    fputs("\n冒烟按进程症状累计重试。场景附注独立计数，不能授予窗口资格。"
+          "NA 代表本次投影缺少该项证据。冒烟不计入性能成绩。\n\n"
+          "|尝试|进程结果|场景证据|窗口资格或原因|计分|\n|---|---|---|---|---|\n", report.fp);
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+        fprintf(report.fp, "|%d|%s|%s|%s|否|\n", sqlite3_column_int(stmt, 0),
+                sqlite3_column_text(stmt, 1), sqlite3_column_text(stmt, 2),
+                sqlite3_column_text(stmt, 3));
+    CHECK(rc == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+}
+
 // A retrospective snapshot cannot copy the current materialized result.
 // Derive visible facts using the whole prefix, even when the requested
 // lower bound excludes the original launch. Only modify the temporary view.
@@ -563,6 +588,8 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
         sqlite3_finalize(stmt);
     }
     if (!text && !csv) {
+        if (m31)
+            smoke_report();
         table("pairs.csv", "select * from projected_pairs order by rowid", 0);
         if (!legacy) {
             table("signatures.csv",

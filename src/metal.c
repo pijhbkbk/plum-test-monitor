@@ -135,6 +135,7 @@ typedef struct {
     const ptm_runtime *runtime;
     char *why;
     size_t cap;
+    ptm_smoke_note *note;
 } context;
 
 static bool join(char dst[PATH_MAX], const char *base, const char *name) {
@@ -923,7 +924,7 @@ static bool fresh(context *c, const char *file) {
     if (!regular(file) || stat(file, &s) || s.st_size <= 0 || s.st_nlink != 1)
         return false;
     i64 m = s.st_mtimespec.tv_sec * 1000000000LL + s.st_mtimespec.tv_nsec;
-    return m >= c->birth * 1000 && m <= c->end;
+    return c->birth > 0 && c->birth <= INT64_MAX / 1000 && m >= c->birth * 1000 && m <= c->end;
 }
 static bool registration(const char *path) {
     char *data = ptm_read(path, 1024, NULL);
@@ -1456,7 +1457,8 @@ static bool service_assertion(context *c, const char *run, int rows) {
                          "?1->>'$.service.callbacks'=0 and ?1->>'$.service.released'=0");
     return n == 6 && service_formats(c, run) == 0;
 }
-static bool frame_prefix(FILE *f, int count, int boundary, const char *mode, const char *reason) {
+static bool frame_prefix_checked(FILE *f, int count, int boundary, const char *mode,
+                                 const char *reason, i64 last_allowed_us) {
     if (!f || count < 1 || count > 65536)
         return false;
     char line[512];
@@ -1491,7 +1493,9 @@ static bool frame_prefix(FILE *f, int count, int boundary, const char *mode, con
             return false;
         if (gap || mismatch)
             break;
-        if (i >= 2 && (fields[9] < 4 || fields[10] < 4 || fields[11] < 20480))
+        bool short_draw = i >= 2 && (fields[9] < 4 || fields[10] < 4 || fields[11] < 20480);
+        if (last > last_allowed_us ||
+            short_draw != (i + 1 == count && SAME(reason, "draw_mismatch")))
             return false;
         if (observed < 0 && i % 240 == 0 && last - start >= 10000000) {
             observed = i;
@@ -1502,6 +1506,66 @@ static bool frame_prefix(FILE *f, int count, int boundary, const char *mode, con
     }
     return observed == boundary && fgetc(f) == EOF && !ferror(f);
 }
+static bool frame_prefix(FILE *f, int count, int boundary, const char *mode, const char *reason) {
+    /* Original negative-result domain. Never accept draw_mismatch here. */
+    return !SAME(reason, "draw_mismatch") &&
+           frame_prefix_checked(f, count, boundary, mode, reason, INT64_MAX);
+}
+/* Called only after validating the launch, direct wait, scene identity,
+ * native device, stdout sequence, initial config and first draw receipt.
+ * A verified prefix is useful even if the independent window gate fails.
+ * It can never create a seal, a performance sample or a terminal negative. */
+static void note_smoke(context *c, const char *run, const char *dir, const char *reason, int count,
+                       bool same_config, bool window_rejected, const char *window_reason) {
+    if (!c->note || c->raw != 256 || c->n < 5 || c->n > 8 || count < 2 || count > 241 ||
+        !((SAME(reason, "draw_mismatch") && count >= 3) ||
+          (SAME(reason, "window_drift") && !same_config)))
+        return;
+    if (!same_config &&
+        !condition(c->sql, run,
+                   "json_type(?1,'$.end_config.focused')='false' and "
+                   "json_type(?1,'$.start_config.focused')='true' and "
+                   "json_remove(?1->'start_config','$.focused')="
+                   "json_remove(?1->'end_config','$.focused')"))
+        return;
+    if (!condition(c->sql, run,
+                   "?1->>'schema'='PlumRTS-1' and ?1->>'seed'=20261226 and ?1->>'period'=240 and "
+                   "?1->>'first_frame'=0 and ?1->>'boundary_frame'=-1 and "
+                   "json_type(?1,'$.events_saved')='true' and ?1->>'kind'='smoke' and "
+                   "json_type(?1,'$.source') is null and json_type(?1,'$.synthetic') is null and "
+                   "json_array_length(?1,'$.cycle_logic')=240") ||
+        !condition(c->sql, run,
+                   "json_type(?1,'$.period')='integer' and json_type(?1,'$.seed')='integer' and "
+                   "json_type(?1,'$.first_frame')='integer' and json_type(?1,'$.capacity')='integer' "
+                   "and json_type(?1,'$.boundary_frame')='integer' and ?1->'service'='{}'") ||
+        !condition(c->sql, run, SAME(mode(c->n), "pace") ? "?1->>'mode'='pace'"
+                                                         : "?1->>'mode'='free'"))
+        return;
+    sqlite3_stmt *q = NULL;
+    if (sqlite3_prepare_v2(c->sql,
+                          "select value from json_each(?1,'$.cycle_logic') order by key",
+                          -1, &q, NULL) != SQLITE_OK)
+        return;
+    bool ok = sqlite3_bind_text(q, 1, run, -1, SQLITE_STATIC) == SQLITE_OK;
+    for (int i = 0; i < 240 && ok; i++)
+        ok = sqlite3_step(q) == SQLITE_ROW && sqlite3_column_type(q, 0) == SQLITE_INTEGER &&
+             sqlite3_column_int64(q, 0) == ptm_score_logic(i);
+    sqlite3_finalize(q);
+    char path[PATH_MAX];
+    if (!ok || !join(path, dir, "events.csv") || !fresh(c, path))
+        return;
+    FILE *events = fopen(path, "r");
+    if (!events)
+        return;
+    ok = frame_prefix_checked(events, count, -1, mode(c->n), reason, (c->reaped - c->started) / 1000);
+    if (fclose(events) || !ok)
+        return;
+    *c->note = (ptm_smoke_note){
+        .kind = SAME(reason, "draw_mismatch") ? PTM_SMOKE_DRAW_MISMATCH : PTM_SMOKE_FOCUS_DRIFT,
+        .last_frame = count - 1, .end_focus_lost = !same_config, .window_rejected = window_rejected};
+    strlcpy(c->note->window_reason, window_reason, sizeof c->note->window_reason);
+}
+
 static int negative_result(context *c, const char *run, const char *path, const char *reason,
                            int count) {
     bool service_error = SAME(reason, "service_surface_words");
@@ -1542,6 +1606,124 @@ static int negative_result(context *c, const char *run, const char *path, const 
     return 1;
 }
 
+// A label is secondary evidence, never a substitute for an approved window.
+// Separately require intact byte ranges on both streams, including the draw
+// marker's final newline. A stale or partial row cannot borrow a later receipt.
+static bool smoke_index(context *c, size_t draw_offset, i64 draw, i64 out_bytes, i64 err_bytes) {
+    char path[PATH_MAX], line[256];
+    if (!join(path, c->dir, "index.csv") || !fresh(c, path))
+        return false;
+    FILE *file = fopen(path, "r");
+    if (!file)
+        return false;
+    i64 seq = 0, previous = c->started, bytes[2] = {0};
+    bool matched = false;
+    bool ok = fgets(line, sizeof line, file) &&
+              SAME(line, "seq,wall_ns,mono_ns,stream,offset,length,stored\n");
+    while (ok && fgets(line, sizeof line, file)) {
+        i64 values[7];
+        char *row = line;
+        for (int j = 0; j < 7; ++j) {
+            char *v = strsep(&row, j == 6 ? "\n" : ",");
+            if (!v || !*v || !row || strlen(v) > 19 || v[strspn(v, "0123456789")]) {
+                ok = false;
+                break;
+            }
+            errno = 0;
+            values[j] = strtoll(v, NULL, 10);
+            if (errno) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok || *row || values[0] != ++seq || values[1] <= 0 || values[1] > c->end ||
+            values[2] < previous || values[3] > 1 || values[4] != bytes[values[3]] ||
+            !values[5] || values[5] > 16384 || values[6] != 1) {
+            ok = false;
+            break;
+        }
+        int stream = (int)values[3];
+        previous = values[2];
+        bytes[stream] += values[5];
+        if (bytes[stream] > (stream ? err_bytes : out_bytes)) {
+            ok = false;
+            break;
+        }
+        if (!stream && (i64)draw_offset >= values[4] && (i64)draw_offset < bytes[0])
+            matched = previous == draw;
+    }
+    ok = ok && matched && !ferror(file) && bytes[0] == out_bytes && bytes[1] == err_bytes;
+    return !fclose(file) && ok;
+}
+
+// open_instance and launch_ok have already checked the signed runtime, role,
+// arguments, direct parent and generation. Check the additional smoke-only
+// evidence without changing the meaning of a historical exit or retry budget.
+static bool smoke_receipts(context *c, i64 draw, size_t draw_offset, const char *start,
+                           size_t out_bytes) {
+    struct stat st;
+    char path[PATH_MAX];
+    if (draw < c->started || draw > c->reaped || c->started <= 0 ||
+        !join(path, c->dir, "stderr.log") || !regular(path) || stat(path, &st) || st.st_size < 0 ||
+        !smoke_index(c, draw_offset, draw, (i64)out_bytes, st.st_size) ||
+        !condition(c->sql, start,
+                   "json_type(?1,'$.pid')='integer' and json_type(?1,'$.vsync')='integer' and "
+                   "json_type(?1,'$.max_fps')='integer' and json_type(?1,'$.thread_model')='integer' "
+                   "and json_type(?1,'$.main_engine_thread_id')='integer' and "
+                   "json_type(?1,'$.caller_engine_thread_id')='integer' and "
+                   "?1->>'main_engine_thread_id'>0 and json_type(?1,'$.screen')='integer' and "
+                   "json_type(?1,'$.window_mode')='integer' and "
+                   "json_type(?1,'$.version.major')='integer' and "
+                   "json_type(?1,'$.version.minor')='integer'"))
+        return false;
+    char *sql = sqlite3_mprintf(
+        "with obs as materialized (select seq,attempt,kind,detail,source,boot,mono_ns,"
+        "case when json_valid(detail) then detail else '{}' end as payload from events "
+        "where attempt=%d) "
+        "select count(*)=1 from attempts a join obs l on l.attempt=a.id and l.kind='launch' "
+        "join obs d on d.attempt=a.id and d.kind='first-draw-read' "
+        "join obs w on w.attempt=a.id and w.kind='waitpid' "
+        "join obs b on b.attempt=a.id and b.kind='bytes' "
+        "join obs t on t.attempt=a.id and t.kind='tail' "
+        "where a.id=%d and a.pid=%d and a.birth=%lld and a.raw=256 and a.exit_code=1 and "
+        "a.exit_signal is null and a.cause='' and a.signal_origin is null and a.stream_ok=1 "
+        "and l.source=a.parent and d.source=a.parent and w.source=a.parent and "
+        "b.source=a.parent and t.source=a.parent and l.boot=a.boot and d.boot=a.boot and "
+        "w.boot=a.boot and b.boot=a.boot and t.boot=a.boot and l.seq<d.seq and d.seq<w.seq and "
+        "w.seq<b.seq and b.seq<t.seq and l.mono_ns<=%lld and %lld<=d.mono_ns and "
+        "%lld-l.mono_ns<=20000000000 and w.mono_ns<=b.mono_ns and b.mono_ns<=t.mono_ns and "
+        "d.mono_ns<=a.reaped_ns and a.reaped_ns<=w.mono_ns and "
+        "json_type(l.payload,'$.confirmed')='integer' and l.payload->>'confirmed'=1 and "
+        "json_type(l.payload,'$.pid')='integer' and json_type(l.payload,'$.birth_us')='integer' "
+        "and json_type(l.payload,'$.parent')='integer' and l.payload->>'parent'=a.parent "
+        "and l.payload->>'pid'=a.pid and l.payload->>'birth_us'=a.birth "
+        "and w.payload->>'source'='' and w.payload->>'raw'=256 and "
+        "json_type(w.payload,'$.raw')='integer' and t.detail='complete' and "
+        "json_type(b.payload,'$.out')='integer' and b.payload->>'out'=%lld and "
+        "json_type(b.payload,'$.err')='integer' and b.payload->>'err'=%lld and "
+        "(select count(*) from events where attempt=a.id and kind in "
+        "('launch','first-draw-read','waitpid','bytes','tail','signal.9','first-loss','gap'))=5",
+        c->id, c->id, c->pid, c->birth, draw, draw, draw, (i64)out_bytes, (i64)st.st_size);
+    char ok[4];
+    bool accepted = sql && load(c->sql, sql, NULL, ok, sizeof ok) && SAME(ok, "1");
+    sqlite3_free(sql);
+    return accepted;
+}
+
+static bool smoke_device(context *c, const char *start, const char *line) {
+    if (c->fixture)
+        return SAME(line, "PTM isolated Metal / Mobile / Apple M1");
+    char api[32], gpu[128], expected[256];
+    if (!field(c->sql, start, "$.api", api, sizeof api) || !*api ||
+        !field(c->sql, start, "$.gpu", gpu, sizeof gpu) ||
+        !condition(c->sql, start, "json_type(?1,'$.api')='text' and ?1->>'gpu'=?1->>'adapter' "
+                                  "and ?1->>'gpu' in ('Apple M1','Apple M1 (Apple7)')"))
+        return false;
+    snprintf(expected, sizeof expected, "Metal %s - Forward Mobile - Using Device #0: Apple - %s",
+             api, gpu);
+    return SAME(line, expected);
+}
+
 static int scene(context *c, char *out, const char *run, const char *dir) {
     char reason[64], first[128], last[128], start[8192], path[PATH_MAX], digest_value[65], meta[32];
     REQUIRE(
@@ -1549,7 +1731,7 @@ static int scene(context *c, char *out, const char *run, const char *dir) {
             config(c, start) &&
             condition(
                 c->sql, run,
-                "?1->'start_config'=?1->'end_config' and ?1->>'capacity'=65536 and "
+                "?1->>'capacity'=65536 and "
                 "json_type(?1,'$.clock_present')='true' and json_type(?1,'$.last_frame')='integer'"),
         "场景配置、同步、焦点或首尾状态异常");
     REQUIRE(condition(c->sql, run,
@@ -1573,8 +1755,20 @@ static int scene(context *c, char *out, const char *run, const char *dir) {
     char *cursor = out, *line;
     int stage = 0;
     i64 draw = 0;
+    size_t draw_offset = 0, out_bytes = strlen(out);
+    bool device = false, clean_lines = out_bytes && out[out_bytes - 1] == '\n';
     while ((line = strsep(&cursor, "\n"))) {
-        line[strcspn(line, "\r")] = 0;
+        char *cr = strchr(line, '\r');
+        if (cr && cr[1])
+            clean_lines = false;
+        if (cr)
+            *cr = 0;
+        if (c->note && c->raw == 256 && !stage &&
+            (!strncmp(line, "Metal ", 6) || !strncmp(line, "PTM isolated ", 13)) &&
+            smoke_device(c, start, line)) {
+            clean_lines = clean_lines && !device;
+            device = true;
+        }
         if (strstr(line, "PLUM_RTS_CONFIG")) {
             REQUIRE(stage == 0 && !strncmp(line, "PLUM_RTS_CONFIG ", 16) &&
                         valid_json(c->sql, line + 16),
@@ -1586,12 +1780,14 @@ static int scene(context *c, char *out, const char *run, const char *dir) {
             stage = 1;
         } else if (strstr(line, "PLUM_FIRST_DRAW")) {
             REQUIRE(stage == 1 && SAME(line, first) && cursor, "首绘标记或 PID 错配");
-            draw = first_draw_arrival(c, (size_t)(cursor - out - 1));
+            draw_offset = (size_t)(cursor - out - 1);
+            draw = first_draw_arrival(c, draw_offset);
             stage = 2;
         } else if (strstr(line, "PLUM_RTS_END")) {
             REQUIRE(stage == 2 && SAME(line, last), "退出标记或持续帧数不符");
             stage = 3;
-        }
+        } else if (stage && *line)
+            clean_lines = false;
     }
     REQUIRE(stage == 3 && draw > 0 && count > 1, "缺少首绘、完整输出或持续绘制");
     char draw_sql[256], draw_ok[4];
@@ -1600,8 +1796,18 @@ static int scene(context *c, char *out, const char *run, const char *dir) {
              "and attempt=%d", draw, c->id);
     REQUIRE(load(c->sql,draw_sql,NULL,draw_ok,sizeof draw_ok) && SAME(draw_ok,"1"),
             "首绘标记和原始字节索引时间不一致");
-    if (ptm_watch_window(c->root, c->id, c->fixture, draw, c->why, c->cap))
+    bool same_config = condition(c->sql, run, "?1->'start_config'=?1->'end_config'");
+    char window_reason[96] = {0};
+    bool rejected = ptm_watch_window(c->root, c->id, c->fixture, draw, window_reason,
+                                     sizeof window_reason) != 0;
+    if (c->note && c->raw == 256 && c->n >= 5 && c->n <= 8 && device && clean_lines &&
+        smoke_receipts(c, draw, draw_offset, start, out_bytes))
+        note_smoke(c, run, dir, reason, count, same_config, rejected, window_reason);
+    if (rejected) {
+        snprintf(c->why, c->cap, "%s", window_reason);
         return 2;
+    }
+    REQUIRE(same_config, "场景首尾状态异常");
     char clock[PATH_MAX];
     REQUIRE(c->runtime && release_paths(c->image, clock) && SAME(c->runtime->clock, clock) &&
                 signed_code(clock, MH_DYLIB, c->runtime->clock_sha),
@@ -1795,10 +2001,14 @@ static int verify(context *c) {
     REQUIRE(store_file(c->dir, "metal-result.json", body), "核验证据写入或重入一致性失败");
     return rc;
 }
-int ptm_metal_verify(const char *run, int id, int fixture, char *why, size_t cap) {
+int ptm_metal_verify_noted(const char *run, int id, int fixture, char *why, size_t cap,
+                           ptm_smoke_note *note) {
+    if (note)
+        *note = (ptm_smoke_note){0};
     context c;
     int result = 2;
     if (open_instance(&c, run, id, fixture, why, cap)) {
+        c.note = note;
         ptm_instance owner = {0};
         if (!c.runtime || (!ptm_instance_lookup(c.sql,id,&owner) &&
                            !ptm_window_drained(run,&owner,1,why,cap)))
@@ -1806,4 +2016,7 @@ int ptm_metal_verify(const char *run, int id, int fixture, char *why, size_t cap
     }
     sqlite3_close(c.sql);
     return result;
+}
+int ptm_metal_verify(const char *run, int id, int fixture, char *why, size_t cap) {
+    return ptm_metal_verify_noted(run, id, fixture, why, cap, NULL);
 }
