@@ -37,6 +37,7 @@ typedef struct {
     ptm_delivery markers;
 #ifdef PTM_WATCH_TEST
     unsigned preflight_delay_us;
+    int test_next_attempt;
     atomic_llong test_request_start;
 #endif
 } watch_run;
@@ -88,11 +89,14 @@ static int append_record(const char *name, const char *format, ...) {
 /* Publish the first fault before changing the intervention snapshot. The
  * supervisor never waits on log readers, archive queries, UI or the helper. */
 static void fault(watch_run *run, const char *reason, int emergency) {
+    // Keep the invalidation and its event bound to one owner even when
+    // durable first-error publication spans an attempt handoff.
+    const int id = atomic_load(&run->attempt);
     char line[384];
     int n =
         snprintf(line, sizeof line,
                  "{\"run\":\"%s\",\"fixture\":%d,\"attempt\":%d,\"mono_ns\":%lld,\"reason\":\"%s\"}\n",
-                 run->run, run->fixture, atomic_load(&run->attempt), ptm_watch_time(), reason);
+                 run->run, run->fixture, id, ptm_watch_time(), reason);
     int fd = open("watch/first-error.json", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd >= 0) {
         if (n <= 0 || n >= (int)sizeof line || write(fd, line, (size_t)n) != n || fsync(fd))
@@ -101,7 +105,10 @@ static void fault(watch_run *run, const char *reason, int emergency) {
     }
     if (append_record("watch/events.jsonl", "%s", line))
         atomic_store(&run->failed, 1);
-    int id = atomic_load(&run->attempt);
+#ifdef PTM_WATCH_TEST
+    if (run->test_next_attempt)
+        atomic_store(&run->attempt, run->test_next_attempt);
+#endif
     if (id > 0) {
         char file[96];
         snprintf(file, sizeof file, "watch/invalid-%d", id);
@@ -212,6 +219,8 @@ int ptm_watch_mapping(pid_t pid, const char *name, unsigned long long *dev, unsi
     return 0;
 }
 
+static int permission_current(const watch_run *run, long long now);
+
 static void *observe_windows(void *context) {
     watch_run *run = context;
     sqlite3 *reader = NULL;
@@ -269,7 +278,7 @@ static void *observe_windows(void *context) {
                 row.height = 400;
 #endif
             } else {
-                row.permission = atomic_load(&run->permission);
+                row.permission = permission_current(run, row.begin_ns);
                 ptm_watch_desktop(&row);
             }
             if (!ino)
@@ -1433,6 +1442,15 @@ int ptm_watch_channel_test(const char *root) {
     pthread_join(worker, NULL);
     close(pair[0]);
     close(pair[1]);
-    return !atomic_load(&run.emergency) || access("watch/first-error.json", F_OK);
+    if (!atomic_load(&run.emergency) || access("watch/first-error.json", F_OK))
+        return 1;
+    atomic_store(&run.attempt, 900);
+    run.test_next_attempt = 901;
+    fault(&run, "test.failure-during-handoff", 0);
+    if (access("watch/invalid-900", F_OK) || !access("watch/invalid-901", F_OK)) {
+        fprintf(stderr, "invalid marker did not stay bound to the captured attempt\n");
+        return 22;
+    }
+    return 0;
 }
 #endif

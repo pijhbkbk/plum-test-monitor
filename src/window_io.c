@@ -108,7 +108,8 @@ static int early(const char *root, sqlite3 *reader, sink *s, const ptm_observati
             draw = sqlite3_column_int64(q, 0);
     }
     sqlite3_finalize(q);
-    if (draw < r->owner.launch_ns || r->mono_ns < draw || r->mono_ns - draw > 8 * PTM_SECOND ||
+    if (draw < r->owner.launch_ns || r->mono_ns < draw || (r->front_schema && r->front_ns < draw) ||
+        r->mono_ns - draw > 8 * PTM_SECOND ||
         ptm_watch_time() - draw > 8 * PTM_SECOND)
         return 0;
     char path[PATH_MAX];

@@ -423,6 +423,9 @@ int ptm_verify_windows(const char *root, const ptm_instance *id, long long draw,
             mapped = 1;
         }
         if (!clock_only && r.mono_ns >= draw) {
+            // Keep all negative, timing and geometry checks for a crossing
+            // interval. It cannot attest foreground until a post-draw sample.
+            bool current = !r.front_schema || r.front_ns >= draw;
             if (!window.draw_ns)
                 ptm_window_update(&window, draw, r.focused == 1, true, false);
             if (r.focused != 1 || r.display != 1 || r.permission != 1 || r.onsite != 1 ||
@@ -430,13 +433,14 @@ int ptm_verify_windows(const char *root, const ptm_instance *id, long long draw,
                 (first.window_id &&
                  (r.window_id != first.window_id || r.x != first.x || r.y != first.y ||
                   r.height != first.height || r.mono_ns - previous > 240 * PTM_MS)) ||
-                ptm_window_update(&window, r.mono_ns, true, false, true) != PTM_ACCEPT) {
+                (current && ptm_window_update(&window, r.mono_ns, true, false, true) != PTM_ACCEPT)) {
                 error = !r.front_schema                       ? "window.focus-or-geometry"
                         : r.foreground == PTM_FRONT_LATE     ? "window.observation-late"
                         : r.foreground == PTM_FRONT_UNKNOWN  ? "window.foreground-unknown"
                         : r.permission != 1                  ? "window.permission-unavailable"
                         : r.display != 1                     ? "window.display"
                         : r.onsite != 1                      ? "window.visibility"
+                        : !current                           ? "window.foreground-before-draw"
                         : r.foreground != PTM_FRONT_TARGET   ? "window.foreground"
                                                             : "window.geometry-or-gap";
                 break;

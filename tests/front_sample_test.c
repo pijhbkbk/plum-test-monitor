@@ -272,6 +272,49 @@ static void schema_tests(void) {
         .width = 640, .height = 432, .clock_device = 1, .clock_inode = 1};
     strlcpy(r.owner.run, owner.run, sizeof r.owner.run);
     char why[128], buf[640];
+    // The early marker must reject a getter sampled one nanosecond
+    // before first draw, but must accept the exact boundary.
+    for (int i = 0; i < 2; ++i) {
+        ptm_observation e = r;
+        e.owner.attempt = 40 + i;
+        long long at = ptm_watch_time() - PTM_MS;
+        e.owner.launch_ns = at - 100;
+        e.owner.end_ns = 0;
+        e.begin_ns = at - 5;
+        e.front_ns = at - 1 + i;
+        e.mono_ns = at + 1;
+        sqlite3 *db;
+        CHECK_FRONT(!sqlite3_open("ledger.sqlite", &db));
+        char *sql = sqlite3_mprintf(
+            "insert into events(attempt,kind,detail) values(%d,'first-draw-read',%lld)",
+            e.owner.attempt, at);
+        CHECK_FRONT(sql && !sqlite3_exec(db, sql, NULL, NULL, NULL));
+        sqlite3_free(sql);
+        CHECK_FRONT(!sqlite3_close(db));
+        atomic_int failed = 0;
+        ptm_window_writer *writer = ptm_window_start(root, &failed);
+        CHECK_FRONT(writer && !ptm_window_offer(writer, &e, 1));
+        e.owner.end_ns = at + 2;
+        CHECK_FRONT(!ptm_window_end(writer, &e.owner, 1));
+        CHECK_FRONT(!ptm_window_stop(writer) && !atomic_load(&failed));
+        snprintf(buf, sizeof buf, "watch/window-ready-%d", e.owner.attempt);
+        CHECK_FRONT((access(buf, F_OK) == 0) == i);
+    }
+    // An interval straddling first draw may constrain geometry, but
+    // pre-draw foreground data alone cannot be its post-draw proof.
+    ptm_observation cross = r;
+    cross.owner.attempt = 30;
+    cross.begin_ns = draw - 2;
+    cross.front_ns = draw - 1;
+    cross.mono_ns = draw + 50 * PTM_MS;
+    CHECK_FRONT(!ptm_write_window(root, &cross));
+    CHECK_FRONT(ptm_verify_windows(root, &cross.owner, draw, NULL, why, sizeof why) == 1);
+    CHECK_FRONT(!strcmp(why, "window.incomplete"));
+    cross.front_seq = 2;
+    cross.begin_ns = cross.front_ns = draw + 60 * PTM_MS;
+    cross.mono_ns = draw + 100 * PTM_MS;
+    CHECK_FRONT(!ptm_write_window(root, &cross));
+    CHECK_FRONT(!ptm_verify_windows(root, &cross.owner, draw, NULL, why, sizeof why));
     const char *cases[] = {"observed", "window.foreground", "window.foreground-unknown",
                            "window.observation-late", "window.stale-or-partial",
                            "window.stale-or-partial", "window.visibility",
