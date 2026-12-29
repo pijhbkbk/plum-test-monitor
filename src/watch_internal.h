@@ -68,6 +68,9 @@ int ptm_watch_main(const char *root);
 void ptm_watch_cancel(void);
 void ptm_watch_desktop(ptm_observation *row);
 #ifdef PTM_FRONT_TEST
+#ifndef PTM_WATCH_TEST
+#error "The controlled source is isolated to PTM_WATCH_TEST"
+#endif
 int ptm_front_test_pid(void);
 void ptm_front_test_window(ptm_observation *row);
 int ptm_front_test_fail(int stage);

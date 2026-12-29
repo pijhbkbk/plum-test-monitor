@@ -168,7 +168,7 @@ static void launch_owner(void) {
     CHECK_FRONT(!posix_spawn_file_actions_adddup2(&a, p[0], 0));
     CHECK_FRONT(!posix_spawn_file_actions_addclose(&a, p[1]));
     char *args[] = {self, "--owner", NULL};
-    char *env[] = {"PATH=/nonexistent", NULL};
+    char *env[] = {"PATH=/usr/bin:/bin", NULL};
     CHECK_FRONT(!posix_spawn(&target, self, &a, NULL, args, env));
     CHECK_FRONT(!posix_spawn_file_actions_destroy(&a));
     close(p[0]);
