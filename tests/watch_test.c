@@ -212,7 +212,11 @@ static void worker(const char *self, const char *root, const char *run) {
     sqlite3_free(sql);
     REQUIRE(!sqlite3_close(db));
     char *args[] = {(char *)self, "--isolated", (char *)root, NULL};
-    char *environment[] = {"PATH=/nonexistent", NULL};
+    // Keep interpreter lookup disabled. The sanitizer runtimes in this
+    // isolated child can use the system symbolizer by absolute path.
+    char *environment[] = {"PATH=/nonexistent", "ASAN_OPTIONS=external_symbolizer_path=/usr/bin/atos",
+                           "UBSAN_OPTIONS=external_symbolizer_path=/usr/bin/atos",
+                           "TSAN_OPTIONS=external_symbolizer_path=/usr/bin/atos", NULL};
     pid_t pid;
     REQUIRE(!posix_spawn(&pid, self, NULL, NULL, args, environment));
     long long limit = ptm_watch_time() + 5 * PTM_SECOND;
