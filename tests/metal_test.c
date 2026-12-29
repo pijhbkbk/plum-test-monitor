@@ -3,21 +3,21 @@
 #include "../src/metal.c"
 
 static int checks;
-#define EXPECT(label, expr)                                                                             \
-    do {                                                                                                \
-        if (!(expr)) {                                                                                  \
-            fprintf(stderr, "FAIL line %d %s\n", __LINE__, label);                                      \
-            exit(1);                                                                                    \
-        }                                                                                               \
-        ++checks;                                                                                       \
-        printf("metal %s\n", label);                                                                    \
+#define EXPECT(label, expr)                                                                            \
+    do {                                                                                               \
+        if (!(expr)) {                                                                                 \
+            fprintf(stderr, "FAIL line %d %s\n", __LINE__, label);                                     \
+            exit(1);                                                                                   \
+        }                                                                                              \
+        ++checks;                                                                                      \
+        printf("metal %s\n", label);                                                                   \
     } while (0)
 static void strict_identity(void) {
     for (int n = 1; n < 4; n++) {
         const char *stage = initial[n];
         i64 t = 1000000000LL, d = t + 50000000;
-#define SHORT(visible, owned, gen, reply, request, answer, result, err, deadline, at, raw)              \
-    ptm_metal_short(stage, visible, owned, gen, reply, request, answer, result, err, t, deadline, at,   \
+#define SHORT(visible, owned, gen, reply, request, answer, result, err, deadline, at, raw)             \
+    ptm_metal_short(stage, visible, owned, gen, reply, request, answer, result, err, t, deadline, at,  \
                     raw)
         EXPECT("import T-1 ns accepted", SHORT(0, 1, 5, 5, n, n, 0, ESRCH, d + 1, d - 1, 0));
         EXPECT("import T refused", !SHORT(0, 1, 5, 5, n, n, 0, ESRCH, d + 1, d, 0));
@@ -92,8 +92,8 @@ static int exercise(const char *root, const char *dir, const char *point, const 
     return ptm_metal_fixture(7, args);
 }
 static void files(const char *root) {
-    EXPECT("positive XML",
-           exercise(root, "xml", "C-tests", "") == 0 && xml_results("tests.xml", 1, "PTM-Fixture") == 0);
+    EXPECT("positive XML", exercise(root, "xml", "C-tests", "") == 0 &&
+                               xml_results("tests.xml", 1, "PTM-Fixture") == 0);
     EXPECT("fixture XML refused by live", xml_results("tests.xml", 0, "PTM-Fixture") == 2);
     EXPECT("mismatched image", xml_results("tests.xml", 1, "different") == 2);
     EXPECT("name miss despite same aggregate", exercise(root, "miss", "C-tests", "bad-xml") == 0 &&
@@ -129,6 +129,12 @@ static void files(const char *root) {
                  .pid = getpid()};
     EXPECT("memory database", !sqlite3_open(":memory:", &c.sql));
     char *run = ptm_read("raw/run.json", 65536, NULL), config_text[2048];
+    EXPECT("empty point cannot select image", image_index(5, "") == -1);
+    EXPECT("unknown stage cannot select image", image_index(34, "free-6-C") == -1);
+    EXPECT("empty context rejected before reading properties", !config(&c, "{}"));
+    strlcpy(c.point, "smoke-pace-C", sizeof c.point);
+    EXPECT("wrong side cannot select image", image_index(c.n, c.point) == -1);
+    strlcpy(c.point, "smoke-pace-A", sizeof c.point);
     EXPECT("scene properties",
            run && field(c.sql, run, "$.start_config", config_text, sizeof config_text) &&
                config(&c, config_text));
@@ -152,19 +158,20 @@ static void negative_frames(const char *root) {
         EXPECT("prefix temporary material", f);
         fprintf(f, "%s\n", PTM_EVENT_HEADER);
         for (int j = 0; j < 3; j++)
-            fprintf(f, "%d,%d,%d,1,%d,4096,4,8192,%" PRId64 ",12,8,20500,%d,%d\n", j, 200000 + j * 16300,
-                    j, 4096 - (j == 2 && i == 0), ptm_score_logic(j), j + 7, j + 8 + (j == 2 && i == 1));
+            fprintf(f, "%d,%d,%d,1,%d,4096,4,8192,%" PRId64 ",12,8,20500,%d,%d\n", j,
+                    200000 + j * 16300, j, 4096 - (j == 2 && i == 0), ptm_score_logic(j), j + 7,
+                    j + 8 + (j == 2 && i == 1));
         EXPECT("prefix saved", !fclose(f));
         c.n = i == 2 ? 9 : 10;
         char *body = NULL;
         size_t len = 0;
         FILE *json = open_memstream(&body, &len);
         EXPECT("prefix run", json);
-        fprintf(
-            json,
-            "{\"schema\":\"PlumRTS-1\",\"kind\":\"%s\",\"mode\":\"pace\",\"boundary_frame\":-1,\"events_"
-            "saved\":true,\"seed\":20261226,\"period\":240,\"first_frame\":0,\"cycle_logic\":[",
-            kind(c.n));
+        fprintf(json,
+                "{\"schema\":\"PlumRTS-1\",\"kind\":\"%s\",\"mode\":\"pace\",\"boundary_frame\":-1,"
+                "\"events_"
+                "saved\":true,\"seed\":20261226,\"period\":240,\"first_frame\":0,\"cycle_logic\":[",
+                kind(c.n));
         for (int j = 0; j < 240; j++)
             fprintf(json, "%s%" PRId64, j ? "," : "", ptm_score_logic(j));
         fputs("],\"shots\":{},\"service\":{", json);

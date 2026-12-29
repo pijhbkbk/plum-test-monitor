@@ -7,12 +7,12 @@
 
 // Separate test binary only. It emits protocol artifacts, never an eligibility
 // verdict. The environment gate is also checked at dispatch by the host.
-#define NEED(x)                                                                                         \
-    do {                                                                                                \
-        if (!(x)) {                                                                                     \
-            fprintf(stderr, "fixture check line %d\n", __LINE__);                                       \
-            return 70;                                                                                  \
-        }                                                                                               \
+#define NEED(x)                                                                                        \
+    do {                                                                                               \
+        if (!(x)) {                                                                                    \
+            fprintf(stderr, "fixture check line %d\n", __LINE__);                                      \
+            return 70;                                                                                 \
+        }                                                                                              \
     } while (0)
 static bool fault(const char *name) {
     const char *v = getenv("PTM_METAL_FAULT");
@@ -291,19 +291,20 @@ static int visual(const char *point) {
          smoke = !strncmp(point, "smoke-", 6);
     const char *mode = pace ? "pace" : "free", *kind = svc ? "service" : smoke ? "smoke" : "measure";
     char cfg[2048];
-    snprintf(cfg, sizeof cfg,
-             "{\"pid\":%d,\"version\":{\"major\":4,\"minor\":8,\"hash\":\"%s\"},\"architecture\":"
-             "\"arm64\",\"display\":\"macOS\",\"release\":true,\"editor\":false,\"driver\":\"%s\","
-             "\"method\":\"mobile\",\"rd\":true,\"vendor\":\"Apple\",\"gpu\":\"Apple "
-             "M1\",\"audio\":\"Dummy\",\"thread_model\":1,\"on_render_thread\":true,\"is_main_thread\":"
-             "true,\"main_engine_thread_id\":23,\"caller_engine_thread_id\":23,\"vsync\":%d,\"max_fps\":"
-             "%d,\"focused\":%s,\"drawable\":true,\"window_mode\":0,\"screen\":0,\"hz\":60,\"screen_"
-             "scale\":2,\"max_screen_scale\":2,\"points_derived\":[640,400],\"window_px\":[1280,800],"
-             "\"texture_px\":[1280,800],\"viewport_px\":[1280,800],\"rd_px\":[1280,800],\"content_scale_"
-             "mode\":0,\"content_scale_factor\":1,\"scaling_3d_scale\":1}",
-             pid, point[strlen(point) - 1] == 'A' ? PTM_METAL_A : PTM_METAL_C,
-             fault("backend") ? "other" : "metal", pace, pace || fault("free-lock") ? 60 : 0,
-             fault("focus") ? "false" : "true");
+    snprintf(
+        cfg, sizeof cfg,
+        "{\"pid\":%d,\"version\":{\"major\":4,\"minor\":8,\"hash\":\"%s\"},\"architecture\":"
+        "\"arm64\",\"display\":\"macOS\",\"release\":true,\"editor\":false,\"driver\":\"%s\","
+        "\"method\":\"mobile\",\"rd\":true,\"vendor\":\"Apple\",\"gpu\":\"Apple "
+        "M1\",\"audio\":\"Dummy\",\"thread_model\":1,\"on_render_thread\":true,\"is_main_thread\":"
+        "true,\"main_engine_thread_id\":23,\"caller_engine_thread_id\":23,\"vsync\":%d,\"max_fps\":"
+        "%d,\"focused\":%s,\"drawable\":true,\"window_mode\":0,\"screen\":0,\"hz\":60,\"screen_"
+        "scale\":2,\"max_screen_scale\":2,\"points_derived\":[640,400],\"window_px\":[1280,800],"
+        "\"texture_px\":[1280,800],\"viewport_px\":[1280,800],\"rd_px\":[1280,800],\"content_scale_"
+        "mode\":0,\"content_scale_factor\":1,\"scaling_3d_scale\":1}",
+        pid, point[strlen(point) - 1] == 'A' ? PTM_METAL_A : PTM_METAL_C,
+        fault("backend") ? "other" : "metal", pace, pace || fault("free-lock") ? 60 : 0,
+        fault("focus") ? "false" : "true");
     puts("PTM isolated Metal / Mobile / Apple M1");
     printf("PLUM_RTS_CONFIG %s\n", cfg);
     if (!fault("no-draw"))
@@ -342,8 +343,8 @@ static int visual(const char *point) {
 }
 int ptm_metal_fixture(int argc, char **argv) {
     const char *point = getenv("PTM_POINT");
-    NEED(point && getenv("PTM_METAL_FIXTURE") && SAME(getenv("PTM_METAL_FIXTURE"), "1") && argc >= 3 &&
-         environment());
+    NEED(point && *point && getenv("PTM_METAL_FIXTURE") && SAME(getenv("PTM_METAL_FIXTURE"), "1") &&
+         argc >= 3 && environment());
     if (SAME(point, "C-tests")) {
         NEED(argc == 7 && SAME(argv[3], PTM_METAL_FILTER));
         return unit_xml();

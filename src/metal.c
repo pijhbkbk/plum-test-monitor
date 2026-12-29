@@ -1,18 +1,18 @@
 #include "metal.h"
 #include "ptm.h"
-#include "watch.h"
 #include "score.h"
+#include "watch.h"
+#include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
 #include <Security/Security.h>
-#include <CommonCrypto/CommonDigest.h>
-#include <libxml/parser.h>
-#include <dirent.h>
 #include <copyfile.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <libxml/parser.h>
 #include <mach-o/loader.h>
 #include <math.h>
-#include <ctype.h>
 
 // Immutable input fingerprints. Test names are compared as complete UTF-8
 // strings via their digests. No engine code or machine paths are embedded.
@@ -109,12 +109,12 @@ static const char *const test_files[][2] = {
     {"translations.csv", "754b7f01654e0da2d463bf02c701161fc7c4896419cb2950e56587ca3c8c11ec"},
 };
 #define COUNT(x) (sizeof(x) / sizeof((x)[0]))
-#define REQUIRE(cond, msg)                                                                              \
-    do {                                                                                                \
-        if (!(cond)) {                                                                                  \
-            snprintf(c->why, c->cap, "%s", msg);                                                        \
-            return 2;                                                                                   \
-        }                                                                                               \
+#define REQUIRE(cond, msg)                                                                             \
+    do {                                                                                               \
+        if (!(cond)) {                                                                                 \
+            snprintf(c->why, c->cap, "%s", msg);                                                       \
+            return 2;                                                                                  \
+        }                                                                                              \
     } while (0)
 static const char *const binaries[] = {
     "4be83ab8d419f259f9e85ec472e917f758411b2eadcd90f32f1244eea799748a",
@@ -235,8 +235,14 @@ static int index_of(const char *point) {
     }
     return -1;
 }
+// Select a role only after proving that stage and point agree. Never
+// index an unchecked identifier or use a role error as an array index.
 static int image_index(int n, const char *point) {
-    return n < 5 ? 0 : n == 9 || point[strlen(point) - 1] == 'C' ? 2 : 1;
+    if (n < 0 || n >= 34 || !point || !*point || index_of(point) != n)
+        return -1;
+    if (n < 5)
+        return 0;
+    return n == 9 || point[strlen(point) - 1] == 'C' ? 2 : 1;
 }
 static int limits(int n) { return n < 5 ? 180 : n < 10 ? 95 : n < 22 ? 210 : 300; }
 static bool shape(sqlite3 *db, const char *spec, int i, bool fixture, char *image, char *pin) {
@@ -333,10 +339,10 @@ int ptm_metal_plan(const char *data, int fixture, char *why, size_t cap) {
     if (!why || !cap || (fixture != 0 && fixture != 1))
         return 2;
     *why = 0;
-#define ISSUE(msg)                                                                                      \
-    do {                                                                                                \
-        strlcat(why, msg "\n", cap);                                                                    \
-        ++errors;                                                                                       \
+#define ISSUE(msg)                                                                                     \
+    do {                                                                                               \
+        strlcat(why, msg "\n", cap);                                                                   \
+        ++errors;                                                                                      \
     } while (0)
     if (sqlite3_open(":memory:", &db) != SQLITE_OK || !valid_json(db, data) ||
         !condition(db, data,
@@ -367,6 +373,10 @@ int ptm_metal_plan(const char *data, int fixture, char *why, size_t cap) {
         char key[64], spec[8192], path[PATH_MAX], pin[65], name[64];
         name_at(i, name);
         int type = image_index(i, name);
+        if (type < 0) {
+            ISSUE("点位与镜像身份不符。");
+            break;
+        }
         snprintf(key, sizeof key, "$.steps[%d]", i);
         if (!field(db, data, key, spec, sizeof spec) || !shape(db, spec, i, fixture, path, pin)) {
             ISSUE("阶段、参数数组、时限、依赖或镜像类型与冻结计划不符。");
@@ -635,7 +645,8 @@ static int prepare(context *c) {
     if (!c->fixture) {
         REQUIRE(bound(c, "output", p) && !strncmp(c->root, p, strlen(p)) && c->root[strlen(p)] == '/',
                 "试验路径不在冻结输出目录内");
-        REQUIRE(signed_code(c->image, MH_EXECUTE, binaries[image_index(c->n, c->point)]) &&
+        int role = image_index(c->n, c->point);
+        REQUIRE(role >= 0 && signed_code(c->image, MH_EXECUTE, binaries[role]) &&
                     (c->n < 5 || signed_release(c->image)),
                 "启动镜像签名或内容不符");
     }
@@ -699,7 +710,8 @@ static int prepare(context *c) {
                         SAME(asset, manifest),
                     "导入成果未验证或工程漂移");
         }
-        REQUIRE(resource_check(project, c->fixture) && project_tree(c->dir, manifest), "输入摘要不匹配");
+        REQUIRE(resource_check(project, c->fixture) && project_tree(c->dir, manifest),
+                "输入摘要不匹配");
     } else {
         REQUIRE(prior(c, 4, old, asset) && join(src, old, "PlumRTS.pck") &&
                     copy_into(src, c->dir, "PlumRTS.pck") && join(p, c->dir, "PlumRTS.pck") &&
@@ -708,10 +720,11 @@ static int prepare(context *c) {
         REQUIRE(join(p, c->dir, "raw") && !mkdir(p, 0700), "场景要求独立空输出目录");
     }
     char body[1024];
-    snprintf(body, sizeof body,
-             "{\"attempt\":%d,\"point\":\"%s\",\"run_id\":\"%s\",\"fixture\":%d,\"input_sha256\":\"%s\","
-             "\"project_sha256\":\"%s\"}\n",
-             c->id, c->point, c->run, c->fixture, asset, manifest);
+    snprintf(
+        body, sizeof body,
+        "{\"attempt\":%d,\"point\":\"%s\",\"run_id\":\"%s\",\"fixture\":%d,\"input_sha256\":\"%s\","
+        "\"project_sha256\":\"%s\"}\n",
+        c->id, c->point, c->run, c->fixture, asset, manifest);
     REQUIRE(store_file(c->dir, "metal-input.json", body), "输入清单写入失败");
     return 0;
 }
@@ -873,11 +886,12 @@ bool ptm_metal_short(const char *stage, int visible, int adopted, long long gene
 }
 static bool short_evidence(context *c) {
     sqlite3_stmt *s = NULL;
-    const char *q = "select "
-                    "detail->>'visible',detail->>'adopted',detail->>'reply_generation',detail->>'reply_"
-                    "request',detail->>'path_result',detail->>'path_errno',detail->>'reply_ns',detail->>"
-                    "'deadline_ns',detail->>'wait_ns',source=a.parent from events e join attempts a on "
-                    "e.attempt=a.id where e.attempt=?1 and kind='import-esrch'";
+    const char *q =
+        "select "
+        "detail->>'visible',detail->>'adopted',detail->>'reply_generation',detail->>'reply_"
+        "request',detail->>'path_result',detail->>'path_errno',detail->>'reply_ns',detail->>"
+        "'deadline_ns',detail->>'wait_ns',source=a.parent from events e join attempts a on "
+        "e.attempt=a.id where e.attempt=?1 and kind='import-esrch'";
     if (sqlite3_prepare_v2(c->sql, q, -1, &s, NULL) != SQLITE_OK)
         return false;
     sqlite3_bind_int(s, 1, c->id);
@@ -984,8 +998,8 @@ static bool pack_ok(const unsigned char *p, size_t n, const char *project) {
         memcpy(table[i].name, p + at, len);
         at += len;
         const char *name = table[i].name;
-        if (!*name || name[0] == '/' || strstr(name, "..") || strstr(name, "//") || strchr(name, '\\') ||
-            len - strlen(name) > 3 || find_member(table, (int)i, name))
+        if (!*name || name[0] == '/' || strstr(name, "..") || strstr(name, "//") ||
+            strchr(name, '\\') || len - strlen(name) > 3 || find_member(table, (int)i, name))
             return false;
         for (size_t j = strlen(name); j < len; j++)
             if (name[j])
@@ -1200,6 +1214,8 @@ static int service_formats(context *c, const char *json) {
     return 0;
 }
 static bool config(context *c, const char *data) {
+    if (image_index(c->n, c->point) < 1)
+        return false;
     bool pace = SAME(mode(c->n), "pace");
     char *q = sqlite3_mprintf(
         "?1->>'pid'=%d and ?1->>'$.version.major'=4 and ?1->>'$.version.minor'=8 and "
@@ -1367,17 +1383,19 @@ static int negative_result(context *c, const char *run, const char *path, const 
 
 static int scene(context *c, char *out, const char *run, const char *dir) {
     char reason[64], first[128], last[128], start[8192], path[PATH_MAX], digest_value[65], meta[32];
-    REQUIRE(valid_json(c->sql, run) && field(c->sql, run, "$.start_config", start, sizeof start) &&
-                config(c, start) &&
-                condition(
-                    c->sql, run,
-                    "?1->'start_config'=?1->'end_config' and ?1->>'capacity'=65536 and "
-                    "json_type(?1,'$.clock_present')='true' and json_type(?1,'$.last_frame')='integer'"),
-            "场景配置、同步、焦点或首尾状态异常");
+    REQUIRE(
+        valid_json(c->sql, run) && field(c->sql, run, "$.start_config", start, sizeof start) &&
+            config(c, start) &&
+            condition(
+                c->sql, run,
+                "?1->'start_config'=?1->'end_config' and ?1->>'capacity'=65536 and "
+                "json_type(?1,'$.clock_present')='true' and json_type(?1,'$.last_frame')='integer'"),
+        "场景配置、同步、焦点或首尾状态异常");
     REQUIRE(condition(c->sql, run,
-                      c->fixture ? "?1->>'score_source'='PTM-ISOLATED-1'"
-                                 : "json_type(?1,'$.score_source') is null and json_type(?1,'$.source') "
-                                   "is null and json_type(?1,'$.synthetic') is null"),
+                      c->fixture
+                          ? "?1->>'score_source'='PTM-ISOLATED-1'"
+                          : "json_type(?1,'$.score_source') is null and json_type(?1,'$.source') "
+                            "is null and json_type(?1,'$.synthetic') is null"),
             "场景证据域不符");
     REQUIRE(field(c->sql, run, "$.reason", reason, sizeof reason) &&
                 condition(c->sql, run,
