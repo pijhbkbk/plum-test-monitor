@@ -15,6 +15,8 @@ import time
 import zipfile
 from contextlib import contextmanager, closing
 
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+from snapshot import snapshot_checks
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
 from audit import audit, rows, verify, require
 
@@ -351,6 +353,11 @@ def cases_ui():
     finally:
         if (r/'pids.txt').exists():
             run('shutdown',r)
+    snapshots=snapshot_checks(exe,r,raw_dir/'cuts')
+    for cut in snapshots:
+        k=cut['phase']
+        open_zip(raw_dir/'cuts'/(k+'.zip'),out/('cut-'+k))
+    (out/'cuts.json').write_text(json.dumps(snapshots,ensure_ascii=False,indent=2))
     d=parsed('menu',r)
     require(d['history']=={'recover':[1,2],'gate':[3,4,5],'independent':[6]} and
             d['pending']=={'gate':[5]} and d['handoffs']==[2,6] and d['accepted_retries']==0,'ui')

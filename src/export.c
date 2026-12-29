@@ -254,6 +254,45 @@ static void samples(void) {
         gap(0, -1, 0, -1, "samples-unavailable");
     add("samples.csv", &b);
 }
+// A retrospective snapshot cannot copy the current materialized result.
+// Derive visible facts using the whole prefix, even when the requested
+// lower bound excludes the original launch. Only modify the temporary view.
+static void project_at_cutoff(void) {
+    ptm_sql("create temp table prefix as select attempt,kind,wall_ns,detail from events "
+            "where wall_ns<=%lld;create index at_point on prefix(attempt,kind)",
+            until_ns);
+    ptm_sql(
+        "update chosen set phase=case "
+        "when exists(select 1 from prefix where attempt=chosen.id and kind='commit') then 'committed' "
+        "when phase='unknown' and exists(select 1 from prefix where attempt=chosen.id and kind='gap' "
+        "and detail like 'parent lost%%') then 'unknown' "
+        "when phase='cancelled' and end_ns<=%lld then 'cancelled' "
+        "when exists(select 1 from prefix where attempt=chosen.id and kind in "
+        "('tail','launch-failed')) then 'returned' "
+        "when exists(select 1 from prefix where attempt=chosen.id and kind='waitpid') then 'reaped' "
+        "when exists(select 1 from prefix where attempt=chosen.id and kind='launch') then 'live' "
+        "when exists(select 1 from prefix where attempt=chosen.id and kind='claim') then 'claimed' "
+        "else 'intent' end",
+        until_ns);
+    ptm_sql("update chosen set pid=null,parent=null,birth=null where phase in ('intent','claimed');"
+            "update chosen set reason=null,result=null,eligible=0 where phase not in "
+            "('committed','cancelled','unknown');"
+            "update chosen set end_ns=null where end_ns>%lld;"
+            "update chosen set raw=null,reaped_ns=null where not exists(select 1 from prefix where "
+            "attempt=chosen.id and kind='waitpid');"
+            "update chosen set raw=json_extract((select detail from prefix where attempt=chosen.id and "
+            "kind='waitpid'),'$.raw') where phase='reaped';"
+            "update chosen set cause=null where phase in ('intent','claimed','live','reaped');",
+            until_ns);
+    // Qualification belongs to the complete pair, never a lone first arm.
+    ptm_sql("update chosen set eligible=0 where point in (select s.id from steps s where "
+            "s.unit!='point' and "
+            "not exists(select 1 from steps partner join attempts a on a.point=partner.id "
+            "join prefix p on p.attempt=a.id and p.kind='commit' where partner.unit=s.unit and "
+            "partner.id!=s.id "
+            "and a.result='已完成' and a.ordinal=chosen.ordinal))");
+}
+
 int ptm_export(const char *dest, const char *scope, const char *mode) {
     private_data = SAME(mode, "private");
     int text = SAME(mode, "text"), csv = SAME(mode, "csv"), only = 0;
@@ -287,6 +326,10 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
     ptm_sql("create temp table selected as select * from events where wall_ns between %lld and %lld "
             "and (%d=0 or attempt=%d)",
             from_ns, until_ns, only, only);
+    if (!SAME(scope, "all")) {
+        cutoff = ptm_int("select max(seq) from selected");
+        project_at_cutoff();
+    }
     if (!private_data) {
         ptm_sql("create temp table sessions as select boot,row_number() over(order by min(seq)) n from "
                 "events group by boot;"
@@ -369,7 +412,8 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
                         sqlite3_column_int(stmt, 2), sqlite3_column_int(stmt, 3),
                         sqlite3_column_text(stmt, 4), sqlite3_column_text(stmt, 5));
             i64 end = sqlite3_column_int64(stmt, 6);
-            streams(id, end && end <= until_ns && end >= from_ns, text);
+            if (ptm_int("select pid is not null from chosen where id=%d", id))
+                streams(id, end && end <= until_ns && end >= from_ns, text);
         }
         CHECK(rc == SQLITE_DONE);
         sqlite3_finalize(stmt);
