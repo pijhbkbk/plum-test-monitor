@@ -1,6 +1,7 @@
 #include "watch.h"
 #include "watch_internal.h"
 #include "window_io.h"
+#include "watch_trace.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
@@ -272,6 +273,7 @@ typedef struct {
 } exchange;
 typedef struct {
     int role, sockets[2];
+    ptm_service_trace trace;
     watch_run *run;
     pthread_t thread;
 } service;
@@ -349,6 +351,7 @@ static void *observe(void *context) {
         if (recv(p.fd, &row, sizeof row, 0) != sizeof row)
             continue;
         if (row.request != 1) {
+            ptm_trace_begin(&s->trace, row.generation, row.request, row.sent_ns, ptm_watch_time());
             if (s->role == TABLE) {
                 pid_t pids[8192];
                 int bytes = proc_listpids(PROC_ALL_PIDS, 0, pids, sizeof pids);
@@ -365,6 +368,7 @@ static void *observe(void *context) {
             } else {
                 ptm_watch_environment(&row.conditions);
             }
+            ptm_trace_end(&s->trace, ptm_watch_time());
         }
         if (send(p.fd, &row, sizeof row, 0) != sizeof row)
             atomic_store(&s->run->failed, 1);
@@ -400,7 +404,7 @@ static int receive_reply(service *s, ptm_gate *gate, exchange *row, ptm_reply *r
         ssize_t n = recv(p.fd, &incoming, sizeof incoming, 0);
         long long received = ptm_watch_time();
         if (n == sizeof incoming) {
-            *r = (ptm_reply){.request = incoming.request,
+            ptm_reply received_reply = {.request = incoming.request,
                              .generation = incoming.generation,
                              .queued_ns = incoming.sent_ns,
                              .created_ns = gate->created_ns ? gate->created_ns : incoming.sent_ns,
@@ -408,11 +412,13 @@ static int receive_reply(service *s, ptm_gate *gate, exchange *row, ptm_reply *r
                              .last_ns = received,
                              .decoded_ns = ptm_watch_time(),
                              .complete = true};
-            r->valid = incoming.sent_ns == row->sent_ns && incoming.generation == row->generation &&
-                       incoming.request == row->request && (s->role != TABLE || incoming.count >= 0);
-            r->identity_ns = ptm_watch_time();
-            r->committed_ns = ptm_watch_time();
-            ptm_gate_update(gate, r->committed_ns, r, PTM_WAIT);
+            bool matched = ptm_trace_matches(gate, &received_reply);
+            received_reply.valid = matched && (s->role != TABLE || incoming.count >= 0);
+            received_reply.identity_ns = ptm_watch_time();
+            received_reply.committed_ns = ptm_watch_time();
+            ptm_gate_update(gate, received_reply.committed_ns, &received_reply, PTM_WAIT);
+            if (matched)
+                *r = received_reply;
             if (gate->status == PTM_ACCEPT)
                 *row = incoming;
         } else {
@@ -966,6 +972,7 @@ static int commit(watch_run *run, service services[], ptm_readiness *state, ptm_
         fault(run, reason, 0);
     if (atomic_load(&run->emergency))
         return -1;
+    ptm_service_times ct = ptm_trace_get(&services[CORE].trace, &gates[CORE], &replies[CORE]);
     if (append_record(
             "watch/events.jsonl",
             "{\"kind\":\"core\",\"fixture\":%d,\"generation\":%llu,\"queued_ns\":%lld,"
@@ -973,14 +980,19 @@ static int commit(watch_run *run, service services[], ptm_readiness *state, ptm_
             "\"deadline_ns\":%lld,\"status\":%d,\"held\":%d,\"blind_from\":%lld,"
             "\"blind_until\":%lld,\"permission\":%d,\"screen\":%d,\"console\":%d,\"ac\":%d,"
             "\"lid\":%d,\"low_power\":%d,\"idle_ms\":%lld,\"thermal\":%d,\"pressure\":%d,"
-            "\"swapouts\":%lld,\"swap_bytes\":%lld,\"qualified\":%d}\n",
-            run->fixture, generation, begin, (long long)replies[CORE].last_ns,
+            "\"swapouts\":%lld,\"swap_bytes\":%lld,\"qualified\":%d,"
+            "\"timing_schema\":1,\"request_id\":%llu,\"sent_ns\":%lld,\"health_base_ns\":%lld,"
+            "\"request_deadline_ns\":%lld,\"decision_ns\":%lld,\"request_status\":%d,"
+            "\"worker_begin_ns\":%lld,\"worker_end_ns\":%lld}\n",
+            run->fixture, generation, begin, ct.reply_ns,
             (long long)done.decoded_ns, valid_at, (long long)core.terminal_ns,
             (long long)core.deadline_ns, core.status, state->health.held,
             (long long)state->health.blind_from_ns, (long long)state->health.blind_until_ns, permission,
             sample->screen, sample->unlocked, sample->ac, sample->lid, sample->low_power,
             sample->idle_ms, sample->thermal, sample->pressure, sample->swapouts, sample->swap_bytes,
-            ready))
+            ready, rows[CORE].request, rows[CORE].sent_ns, last,
+            (long long)gates[CORE].deadline_ns, (long long)gates[CORE].terminal_ns,
+            gates[CORE].status, ct.begin_ns, ct.end_ns))
         return -1;
     snap->committed = state->health.last_ns;
     snap->generation = (long long)generation;
@@ -995,11 +1007,17 @@ static int commit(watch_run *run, service services[], ptm_readiness *state, ptm_
     /* Optional table is checked after core commit. A timeout can never
        refresh the heartbeat or cancel a healthy target. */
     int table = receive_reply(&services[TABLE], &gates[TABLE], &rows[TABLE], &replies[TABLE]);
+    ptm_service_times tt = ptm_trace_get(&services[TABLE].trace, &gates[TABLE], &replies[TABLE]);
     if (append_record("watch/events.jsonl",
                       "{\"kind\":\"table\",\"generation\":%llu,\"sent_ns\":%lld,\"end_ns\":%lld,"
-                      "\"valid\":%d,\"count\":%d}\n",
+                      "\"valid\":%d,\"count\":%d,\"timing_schema\":1,\"request_id\":%llu,"
+                      "\"sample_ns\":%lld,\"health_base_ns\":%lld,\"request_deadline_ns\":%lld,"
+                      "\"decision_ns\":%lld,\"request_status\":%d,\"reply_ns\":%lld,"
+                      "\"worker_begin_ns\":%lld,\"worker_end_ns\":%lld}\n",
                       generation, rows[TABLE].sent_ns, (long long)gates[TABLE].terminal_ns, table,
-                      table ? rows[TABLE].count : -1))
+                      table ? rows[TABLE].count : -1, rows[TABLE].request, begin, last,
+                      (long long)gates[TABLE].deadline_ns, (long long)gates[TABLE].terminal_ns,
+                      gates[TABLE].status, tt.reply_ns, tt.begin_ns, tt.end_ns))
         return -1;
     return 0;
 }

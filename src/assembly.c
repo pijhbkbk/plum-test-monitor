@@ -9,6 +9,7 @@
 void ptm_assembly_schema(void) {
     ptm_sql("update control set protocol=3;"
             "insert into run_facts values('window_queue','1');"
+            "insert into run_facts values('timing_schema','1');"
             "create table assembly_jobs(job integer primary key, state text not null, "
             "supervisor integer,birth integer,boot text,started_ns integer,finished_ns integer,"
             "reason text,sha text,private_sha text,origin integer,proof text,pck text);"

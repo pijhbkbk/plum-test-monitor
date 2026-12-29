@@ -646,6 +646,9 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
                                 "'$.assembly_state',%d,"
                                 "'$.assembly_sha256',%Q)", manifest, assembly_state,
                                 assembly_state == 1 ? assembly.sha : NULL);
+        if (m31 && ptm_int("select exists(select 1 from run_facts "
+                           "where key='timing_schema' and value='1')"))
+            manifest = ptm_text("select json_set(%Q,'$.timing_schema',1)", manifest);
         entry("manifest.json", manifest, strlen(manifest));
         seal();
     } else {

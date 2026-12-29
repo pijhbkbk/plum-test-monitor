@@ -50,6 +50,8 @@ test:
 	"$(B)/core-test" > "$(RESULT)/core.log"
 	$(CC) $(FLAGS) src/adapter.c tests/adapter_test.c -lsqlite3 -o "$(B)/adapter-test"
 	"$(B)/adapter-test" "$(CURDIR)/plans" "$(RESULT)/protocol" > "$(RESULT)/protocol.log"
+	$(CC) $(FLAGS) tests/watch_trace_test.c src/adapter.c -lsqlite3 -o "$(B)/trace-test"
+	"$(B)/trace-test" > "$(RESULT)/timing.log"
 	$(CC) $(FLAGS) -fobjc-arc -DPTM_METRIC_TEST $(METRICS) tests/metrics_test.c -o "$(B)/metrics-test"
 	"$(B)/metrics-test" > "$(RESULT)/metrics.log"
 	$(CC) $(FLAGS) src/vault.c tests/vault_test.c -lsqlite3 -o "$(B)/vault-test"
@@ -88,6 +90,7 @@ test-pairs:
 	python3 -IB tools/pair_audit.py "$(RESULT)/sweep" > "$(RESULT)/paired.json"
 test-m3: test-pairs
 	python3 -IB tests/m3.py "$(APP)" "$(RESULT)/m3"
+	python3 -IB tests/timing_audit.py "$(RESULT)/m3/shape" "$(RESULT)/m3/first-arm" "$(RESULT)/m3/arm-invalid" > "$(RESULT)/timing-audit.log"
 	python3 -IB tools/m3_audit.py "$(RESULT)" > "$(RESULT)/m3-recomputed.json"
 
 .PHONY: test-m31 lab-m31
