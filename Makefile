@@ -63,6 +63,7 @@ test:
 	python3 -IB tools/score_audit.py --unit "$(RESULT)/score" > "$(RESULT)/score-audit.json"
 	$(CC) $(FLAGS) $(XML) -DPTM_METAL_UNIT tests/metal_test.c src/assembly.c src/bundle.c tests/metal_fixture.c tests/score_fixture.c src/common.c src/adapter.c src/watch.c src/window_io.c src/score.c $(METAL_LIBS) -lz -lsqlite3 -o "$(B)/metal-test"
 	"$(B)/metal-test" "$(CURDIR)/plans" "$(RESULT)/metal-unit" > "$(RESULT)/metal.log"
+	python3 -IB tests/audit_m32.py > "$(RESULT)/audit-m32.log"
 	@for f in core metrics protocol vault score watch metal; do tail -1 "$(RESULT)/$$f.log"; done
 test-integration:
 	python3 -IB tests/integration.py "$(APP)" "$(RESULT)/native"

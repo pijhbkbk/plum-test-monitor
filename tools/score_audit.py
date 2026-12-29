@@ -26,9 +26,13 @@ def parse_object(items):
     return result
 
 
+def decode_json(text):
+    return json.loads(text, object_pairs_hook=parse_object,
+                      parse_constant=lambda name: need(False, "invalid constant " + name))
+
+
 def load(path):
-    return json.loads(path.read_bytes(), object_pairs_hook=parse_object,
-                      parse_constant=lambda text: need(False, "invalid constant " + text))
+    return decode_json(path.read_bytes())
 
 
 def evidence(path, proof_path, attempt, manifest, unit_test):
@@ -64,7 +68,12 @@ def evidence(path, proof_path, attempt, manifest, unit_test):
 
 def rows(path):
     with path.open(encoding="utf-8-sig", newline="") as f:
-        return list(csv.DictReader(f, strict=True))
+        parser = csv.DictReader(f, strict=True)
+        fields = parser.fieldnames
+        need(fields and len(set(fields)) == len(fields), "empty or duplicate CSV columns")
+        data = list(parser)
+        need(all(None not in row and None not in row.values() for row in data), "invalid CSV row")
+        return data
 
 
 def compare(actual, expected, what="score"):
@@ -292,13 +301,194 @@ def check_export(directory):
     return manifest, {s["id"]:s for s in plan["steps"]}
 
 
+def int_fields(data, keys):
+    # JSON booleans and integral doubles otherwise compare equal to 0 or 1.
+    return all(type(data.get(key)) is int for key in keys)
+
+
+def decimal(text):
+    return isinstance(text, str) and text.isascii() and text.isdecimal() and str(int(text)) == text
+
+
+def pin(v):
+    return isinstance(v, str) and len(v) == 64 and set(v) <= set("0123456789abcdef")
+
+
+def launches_at_cutoff(manifest, attempts, steps, processes, bindings, events):
+    """Only a full projection is obliged to include the entire intent/claim/launch chain."""
+    complete = manifest["scope"] == "all"
+    visible = {}
+    markers = {}
+    for e in events:
+        if e["kind"] in ("intent", "claim", "launch", "waitpid", "first-draw-read"):
+            group = markers.setdefault(str(e["attempt"]), {})
+            need(e["kind"] not in group, "duplicate launch or wait record")
+            group[e["kind"]] = e
+
+    for a in attempts:
+        i = a["id"]
+        ok = a["arm_ok"] == "1"
+        need(decimal(i) and int(i) > 0 and a["arm_ok"] in ("0", "1") and
+             a["eligible"] in ("0", "1"), "attempt flags")
+        need(ok or a["eligible"] == "0", "failed arm marked eligible")
+        need(a["input_hash"] == manifest["plan_sha256"] and a["point"] in steps and
+             all(a[k] == (steps[a["point"]].get(k) or "") for k in ("side", "mode", "stage", "unit")),
+             "attempt step binding")
+        group = markers.get(i, {})
+        intent = group.get("intent")
+        launch = group.get("launch")
+        if complete or intent:
+            need(intent is not None and decode_json(intent["detail"])["point"] == a["point"],
+                 "launch binding: point")
+        if not a["pid"]:
+            need(not ok and not launch and not group.get("waitpid"), "unlaunched attempt")
+            continue
+        need(all(decimal(a[k]) for k in ("pid", "parent", "birth", "started_mono")) and
+             int(a["pid"]) > 1 and int(a["parent"]) > 1 and a["parent"] != a["pid"] and
+             int(a["started_mono"]) > 0 and a["boot"], "process identity")
+        p = processes[i]
+        b = bindings.get(i)
+        if b:
+            role = "C" if a["point"] == "C-service" else a["point"][-1]
+            need(p["role"] == b["role"] == role and
+                 p["source_image_sha256"] == b["source_sha"] and
+                 p["assembly_sha256"] == b["assembly_sha"] and p["pck_sha256"] == b["pck"] and
+                 all(pin(b[k]) for k in ("launch_sha", "source_sha", "clock_sha", "pck",
+                                         "assembly_sha", "argv_sha")), "release process binding")
+        else:
+            need(not (p["role"] or p["assembly_sha256"] or p["pck_sha256"]),
+                 "unexpected editor binding")
+        if complete or launch:
+            need(launch is not None, "launch binding: missing launch")
+            detail = decode_json(launch["detail"])
+            need(int_fields(detail, ("pid", "birth_us", "parent")) and
+                 launch["boot"] == a["boot"] and
+                 launch["source"] == detail["parent"] == int(a["parent"]) and
+                 detail["pid"] == int(a["pid"]) and detail["birth_us"] == int(a["birth"]) and
+                 launch["mono_ns"] >= int(a["started_mono"]) and
+                 detail["sha"] == a["image_sha"] and pin(detail["argv_sha256"]) and
+                 detail["assembly_sha256"] == (b["assembly_sha"] if b else None) and
+                 (not b or detail["argv_sha256"] == b["argv_sha"]), "launch binding")
+            claim = group.get("claim")
+            if complete or claim:
+                need(claim is not None and claim["source"] == launch["source"] and
+                     claim["boot"] == launch["boot"] and claim["seq"] < launch["seq"] and
+                     (not intent or intent["seq"] < claim["seq"]), "launch binding: host")
+            # A suspended process may fail identification. Its observed image may
+            # differ or be unavailable; never substitute the expected image.
+            expected = b["launch_sha"] if b else p["source_image_sha256"]
+            need(type(detail.get("confirmed")) is int and detail["confirmed"] in (0, 1) and
+                 (not detail["sha"] or pin(detail["sha"])) and
+                 (not detail["confirmed"] or
+                  (int(a["birth"]) > 0 and pin(expected) and detail["sha"] == expected)) and
+                 (not ok or detail["confirmed"] == 1), "confirmed image binding")
+            visible[i] = launch
+        wait = group.get("waitpid")
+        need(bool(a["raw"]) == bool(a["reaped_ns"]), "unpaired wait status")
+        if complete or wait:
+            need(bool(wait) == bool(a["reaped_ns"]), "missing wait event")
+        if wait:
+            status = decode_json(wait["detail"])
+            need(wait["boot"] == a["boot"] and wait["source"] == int(a["parent"]) and
+                 type(status["raw"]) is int and str(status["raw"]) == a["raw"] and
+                 decimal(a["reaped_ns"]) and int(a["reaped_ns"]) <= wait["mono_ns"] and
+                 (not launch or (launch["seq"] < wait["seq"] and
+                                 launch["mono_ns"] <= int(a["reaped_ns"]))), "wait identity")
+        if ok:
+            need(a["phase"] == "committed" and a["raw"] == "0" and a["stream_ok"] == "1" and
+                 not a["cause"] and not a["signal_origin"] and a["result"] == "已完成",
+                 "successful launch status")
+    if complete:
+        need(set(visible) == {i for i, group in markers.items() if "launch" in group},
+             "unbound launch event")
+    return visible, markers
+
+
+WINDOW_FIELDS = {"attempt", "fixture", "pid", "birth_us", "mono_ns", "focused", "permission",
+                 "screen_ok", "onscreen", "window_id", "x", "y", "width", "height"}
+FRONT_FIELDS = {"front_schema", "front_seq", "begin_ns", "front_ns", "foreground", "key_window"}
+
+
+def check_windows(path, manifest, a, launch, draw_event, *, qualified=False, identity=None):
+    """Validate provenance even when no proof is expected. Missing data stays missing."""
+    upgraded = manifest.get("front_schema") == 2
+    private = manifest["private"]
+    fields = WINDOW_FIELDS | (FRONT_FIELDS if upgraded else set())
+    clock_fields = {"clock_dev", "clock_ino"} if private else {"clock_match"}
+    lower = launch["mono_ns"] if launch else int(a["started_mono"])
+    upper = int(a["reaped_ns"] or 0)
+    draw = None
+    if qualified:
+        if draw_event:
+            need(decimal(draw_event["detail"]), "first draw clock")
+            draw = int(draw_event["detail"])
+            need(lower <= draw <= upper and
+                 (not launch or draw - lower <= 20_000_000_000) and
+                 draw_event["source"] == int(a["parent"]) and draw_event["boot"] == a["boot"],
+                 "first draw identity")
+        else:
+            need(manifest["scope"] != "all" and not launch, "first draw missing")
+    mapped = False
+    previous = 0
+    geometry = None
+    payload = path.read_bytes()
+    need(not payload or payload.endswith(b"\n"), "partial window row")
+    lines = payload.splitlines()
+    for seq, line in enumerate(lines, 1):
+        w = decode_json(line)
+        need(int_fields(w, ("attempt", "fixture", "pid", "birth_us")) and
+             w["run"] == manifest["run_id"] and w["attempt"] == int(a["id"]) and
+             1 < w["pid"] == int(a["pid"]) < 2**31 and
+             0 < w["birth_us"] == int(a["birth"]) < 2**63 and
+             w["fixture"] == int(manifest["adapter"] == "metal_fixture"), "failed window owner")
+        t = w["mono_ns"]
+        need(type(t) is int and lower <= t < 2**63 and previous < t and (not upper or t <= upper),
+             "failed window time")
+        need(set(w) == fields | clock_fields | {"run"} and int_fields(w, clock_fields),
+             "failed window redaction")
+        if private:
+            need(0 <= w["clock_dev"] < 2**64 and 0 <= w["clock_ino"] < 2**64, "clock storage")
+            if qualified and (w["clock_dev"] or w["clock_ino"]):
+                need(w["clock_dev"] == identity["clock_dev"] and w["clock_ino"] == identity["clock_ino"],
+                     "clock identity")
+                mapped = True
+        else:
+            # -1 is the redacted mismatch marker, never a clock proof.
+            need(w["clock_match"] in ((0, 1) if qualified else (-1, 0, 1)), "failed window redaction")
+            mapped |= w["clock_match"] == 1
+        need(int_fields(w, fields) and w["focused"] in (0, 1) and w["screen_ok"] in (0, 1) and
+             w["permission"] in (0, 1) and 0 <= w["onscreen"] < 2**31 and
+             all(-2**31 <= w[k] < 2**31 for k in ("window_id", "x", "y", "width", "height")),
+             "window status")
+        if upgraded:
+            begin, sample, front = w["begin_ns"], w["front_ns"], w["foreground"]
+            need(w["front_schema"] == 2 and w["front_seq"] == seq and
+                 previous < begin <= t and lower <= begin and (sample == 0 or begin <= sample <= t)
+                 and front in (-2, -1, 0, 1) and (front < 0 or sample > 0) and
+                 (front == -2) == (t - begin > 240_000_000) and
+                 w["focused"] == int(front == 1) and w["key_window"] == -1, "front observation")
+        if draw is not None and t >= draw:
+            rect = tuple(w[k] for k in ("window_id", "x", "y", "width", "height"))
+            need(w["focused"] == w["permission"] == w["screen_ok"] == w["onscreen"] == 1 and
+                 w["window_id"] > 0 and w["width"] == 640 and 400 <= w["height"] <= 460,
+                 "unqualified post-draw window")
+            if geometry is None:
+                need(t - draw <= 8_000_000_000, "late window proof")
+                geometry = rect
+            else:
+                need(geometry == rect and t - previous <= 240_000_000, "window continuity")
+        previous = t
+    if qualified:
+        need(mapped, "clock not observed")
+        if draw is not None:
+            need(geometry is not None and upper - previous <= 240_000_000, "window tail")
+    return lines
+
+
 def verify_assembly(directory, manifest, steps, attempts, events):
     """Cross-check the publication and every visible derived identity, without resolving any path."""
     def sha(p):
         return hashlib.sha256(p.read_bytes()).hexdigest()
-
-    def pin(v):
-        return isinstance(v, str) and len(v) == 64 and set(v) <= set("0123456789abcdef")
 
     def side(point):
         return "C" if point == "C-service" else point[-1]
@@ -307,6 +497,14 @@ def verify_assembly(directory, manifest, steps, attempts, events):
     if manifest.get("protocol") != 3:
         need(plan.get("profile", {}).get("revision") != "r10-ptm-2", "missing M3.1 identity")
         return
+    scope = manifest["scope"]
+    need(scope in ("all", "recent") or scope.startswith(("attempt:", "range:")), "projection scope")
+    need(int_fields(manifest, ("protocol", "private", "assembly_state", "engine_scores")) and
+         ("window_queue" not in manifest or (type(manifest["window_queue"]) is int and
+                                             manifest["window_queue"] in (0, 1))) and
+         manifest["private"] in (0, 1) and
+         ("front_schema" not in manifest or (type(manifest["front_schema"]) is int and
+                                             manifest["front_schema"] == 2)), "projection schema")
     need(plan["profile"]["revision"] == "r10-ptm-2" and
          plan["profile"]["release_pack"] == "bundle_resources_v1", "unknown package policy")
     fixture = manifest["adapter"] == "metal_fixture"
@@ -337,6 +535,16 @@ def verify_assembly(directory, manifest, steps, attempts, events):
             need(p["sha"] == p["launch_image_sha256"] == r["image_sha"] and
                  all(p[k] == r[k] for k in ("pid","birth","boot","parent","raw","phase","reaped_ns")),
                  "actual process identity")
+    launches, markers = launches_at_cutoff(manifest, attempts, steps, by_id, index, events)
+    windows = directory/"watch/windows"
+    # Editor processes can have observations too, but never need the
+    # Release window/clock proof. A failed attempt may leave no window at all.
+    candidates = {r["id"]:r for r in attempts if r["pid"]}
+    for path in windows.glob("*.jsonl"):
+        i = path.stem
+        need(i in candidates, "orphan window")
+        if i not in index or candidates[i]["arm_ok"] != "1":
+            check_windows(path, manifest, candidates[i], launches.get(i), None)
     if state != 1:
         need(state in (-1, 0) and not active and not public.exists() and
              manifest["assembly_sha256"] is None and not manifest["engine_scores"] and
@@ -348,7 +556,9 @@ def verify_assembly(directory, manifest, steps, attempts, events):
     app = load(public)
     digest = sha(public)
     receipt = load(folder/"receipt.json")
-    need(app["schema"] == receipt["schema"] == 1 and app["release_pack"] == "bundle_resources_v1"
+    need(int_fields(app, ("schema", "export_attempt", "job", "fixture")) and
+         type(receipt["schema"]) is int and app["schema"] == receipt["schema"] == 1 and
+         app["release_pack"] == "bundle_resources_v1"
          and app["run_id"] == manifest["run_id"] and app["plan_sha256"] == manifest["plan_sha256"]
          and app["fixture"] == int(fixture) and app["job"] > 0 and
          manifest["assembly_sha256"] == digest == receipt["assembly_sha256"] and
@@ -356,13 +566,15 @@ def verify_assembly(directory, manifest, steps, attempts, events):
     if manifest["private"]:
         need(sha(folder/"identity.json") == receipt["identity_sha256"], "runtime paths changed")
         identities = load(folder/"identity.json")
-        need(identities["A"]["clock_ino"] != identities["C"]["clock_ino"], "shared clock file")
+        need(all(int_fields(identities[k], ("clock_dev", "clock_ino")) for k in "AC") and
+             identities["A"]["clock_ino"] != identities["C"]["clock_ino"], "shared clock file")
     else:
         need(not (folder/"identity.json").exists(), "private identities in redacted export")
     publication, = rows(folder/"publication.csv")
     export_id = app["export_attempt"]
     proof = load(folder/"export-result.json")
-    need(publication["sha"] == digest and int(publication["wall_ns"]) <= manifest["until_ns"]
+    need(int_fields(proof, ("attempt", "pid", "birth_us", "result")) and
+         publication["sha"] == digest and int(publication["wall_ns"]) <= manifest["until_ns"]
          and publication["pck"] == app["pck_sha256"] and pin(publication["pck"]) and
          int(publication["export_attempt"]) == export_id == proof["attempt"] and
          publication["export_proof"] == app["export_proof_sha256"] == sha(folder/"export-result.json")
@@ -376,7 +588,7 @@ def verify_assembly(directory, manifest, steps, attempts, events):
         need(len(seals) == 1 and seals[0]["detail"] == record["proof_sha"] == app["export_proof_sha256"]
              and seals[0]["seq"] < published["seq"] == int(publication["seq"])
              and published["wall_ns"] == int(publication["wall_ns"]) and
-             json.loads(published["detail"]) == receipt and record["point"] == "C-export" and
+             decode_json(published["detail"]) == receipt and record["point"] == "C-export" and
              record["arm_ok"] == "1" and record["raw"] == "0" and record["stream_ok"] == "1"
              and int(record["pid"]) == proof["pid"] and int(record["birth"]) == proof["birth_us"]
              and sha(directory/"streams"/str(export_id)/"metal-result.json") == record["proof_sha"]
@@ -409,17 +621,15 @@ def verify_assembly(directory, manifest, steps, attempts, events):
              and p["pck_sha256"] == b["pck"] == obj["pck_sha256"] and
              p["assembly_sha256"] == b["assembly_sha"] == digest and pin(b["argv_sha"]),
              "cross-run, role, clock or package drift")
-        if complete:
-            e, = [e for e in events if e["attempt"] == int(i) and e["kind"] == "launch"]
-            detail = json.loads(e["detail"])
-            need(e["seq"] > int(publication["seq"]) and detail["assembly_sha256"] == digest and
-                 detail["argv_sha256"] == b["argv_sha"] and detail["sha"] == r["image_sha"],
-                 "launch binding")
+        launch = launches.get(i)
+        if launch:
+            need(launch["seq"] > int(publication["seq"]), "launch before publication")
         if r["arm_ok"] != "1":
             continue
         proof_file = directory/"streams"/i/"metal-result.json"
         item = load(proof_file)
-        need(sha(proof_file) == r["proof_sha"] and p["launch_image_sha256"] == b["launch_sha"] and
+        need(int_fields(item, ("attempt", "pid", "birth_us", "result", "export_attempt")) and
+             sha(proof_file) == r["proof_sha"] and p["launch_image_sha256"] == b["launch_sha"] and
              item["assembly_sha256"] == digest and item["role"] == role and
              item["point"] == r["point"] and item["attempt"] == int(i) and item["result"] == 0 and
              item["run_id"] == manifest["run_id"] and item["launch_image_sha256"] == b["launch_sha"] and
@@ -430,12 +640,16 @@ def verify_assembly(directory, manifest, steps, attempts, events):
         wf = directory/"watch/windows"/(i+".jsonl")
         need(sha(wf) == item["windows_sha256" if manifest["private"] else "public_windows_sha256"],
              "window evidence changed")
-        mapped = False
-        window_lines = wf.read_bytes().splitlines()
+        draw = markers.get(i, {}).get("first-draw-read")
+        window_lines = check_windows(wf, manifest, r, launch, draw, qualified=True,
+                                     identity=identities[role] if manifest["private"] else None)
         if manifest.get("window_queue") or "drain_sha256" in item:
             label = directory/"watch/windows"/(i+".drain.json")
             drain = load(label)
-            need(sha(label) == item["drain_sha256"] and drain["schema"] == 1 and
+            need(int_fields(drain, ("schema", "fixture", "attempt", "pid", "birth_us", "launch_ns",
+                                    "reaped_ns", "rows", "bytes", "last_ns", "peak",
+                                    "max_write_lag_ns", "flushed_ns")) and
+                 sha(label) == item["drain_sha256"] and drain["schema"] == 1 and
                  drain["run"] == app["run_id"] and drain["fixture"] == int(fixture) and
                  drain["attempt"] == int(i) and drain["pid"] == int(r["pid"]) and
                  drain["birth_us"] == int(r["birth"]) and
@@ -447,23 +661,8 @@ def verify_assembly(directory, manifest, steps, attempts, events):
             need(bool(window_lines) and json.loads(window_lines[-1])["mono_ns"] == drain["last_ns"]
                  and drain["last_ns"] <= drain["reaped_ns"] and
                  (not manifest["private"] or drain["bytes"] == wf.stat().st_size), "window tail")
-            if complete:
-                need(drain["launch_ns"] == e["mono_ns"],"window launch identity")
-        for line in window_lines:
-            w = json.loads(line,object_pairs_hook=parse_object)
-            need(w["pid"] == int(r["pid"]) and w["attempt"] == int(i) and
-                 w["birth_us"] == int(r["birth"]) and w["run"] == app["run_id"] and
-                 w["fixture"] == int(fixture), "window generation")
-            if manifest["private"]:
-                if w["clock_dev"] or w["clock_ino"]:
-                    need(w["clock_dev"] == identities[role]["clock_dev"] and
-                         w["clock_ino"] == identities[role]["clock_ino"], "clock identity")
-                    mapped = True
-            else:
-                need("clock_ino" not in w and "clock_dev" not in w and w["clock_match"] in (0,1),
-                     "clock status or redaction")
-                mapped |= w["clock_match"] == 1
-        need(mapped,"clock not observed")
+            if launch:
+                need(drain["launch_ns"] == launch["mono_ns"], "window launch identity")
 
 
 def audit(directory,unit_test=False):
@@ -473,7 +672,11 @@ def audit(directory,unit_test=False):
     else:
         manifest,steps=check_export(directory)
         pairs=rows(directory/"pairs.csv")
-        events=[json.loads(line) for line in (directory/"events.jsonl").read_text().splitlines()]
+        events=[decode_json(line) for line in (directory/"events.jsonl").read_text().splitlines()]
+        if manifest.get("protocol") == 3:
+            need(int_fields(manifest, ("from_ns", "until_ns", "cutoff")) and
+                 all(int_fields(e, ("seq", "mono_ns", "wall_ns", "attempt", "source")) for e in events),
+                 "launch binding: event fields")
         need(all(manifest["from_ns"]<=e["wall_ns"]<=manifest["until_ns"] for e in events),
              "events outside requested interval")
         need(len({e["seq"] for e in events})==len(events),"duplicate event")
