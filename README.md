@@ -1,6 +1,6 @@
 # Plum Test Monitor
 
-**梅花试验监测器** · Native macOS menu bar app for reproducible test runs on Apple Silicon.
+**梅花试验监测器** · Native macOS app for reproducible test runs on Apple Silicon.
 
 Plum Test Monitor is being built to run local test plans, recover interrupted work and preserve the evidence from every attempt. A report should let another engineer trace a failure to the process, the time window and the next experiment.
 
