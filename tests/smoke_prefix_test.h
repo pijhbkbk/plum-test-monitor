@@ -37,8 +37,14 @@ static void smoke_envelope(context *c, const char *dir, const char *body, const 
         "truncated stream", "missing tail", "extra draw", "missing saved output", "device mismatch",
         "bool pid", "fractional count", "missing ledger bytes", "mixed domain", "missing newline",
         "empty reason", "wrong index offset", "malformed marker", "stale frame file",
-        "missing launch", "extra signal", "missing mapped role", "stale end", "wrong wait origin"
+        "missing launch", "extra signal", "missing mapped role", "stale end", "wrong wait origin",
+        "foreign device before valid device", "foreign device after valid device",
+        "last chunk after bytes receipt", "stream wall before birth",
+        "boolean content mode", "floating content mode", "boolean content factor",
+        "boolean 3D scale", "legal post-reap tail", "first chunk before launch",
+        "integral floating factors", "duplicate device"
     };
+    bool classified[COUNT(variants)] = {false};
     for (size_t i = 0; i < COUNT(variants); ++i) {
         char altered[32768];
         const char *fixture = meta;
@@ -57,12 +63,43 @@ static void smoke_envelope(context *c, const char *dir, const char *body, const 
             EXPECT("change one field", load(c->sql, mutate, meta, altered, sizeof altered));
             fixture = altered;
         }
-        const char *banner = i == 10 ? "" : i == 23 ? "Metal / Mobile / Apple M1\n"
-                                                     : "PTM isolated Metal / Mobile / Apple M1\n";
+        // Change both configs and stdout together. Otherwise an unrelated
+        // mismatch would hide SQLite's conversion of JSON true/false to 1/0.
+        char changed_start[2048];
+        const char *shown = config_text;
+        if ((i >= 42 && i <= 45) || i == 48) {
+            const char *keys[] = {"content_scale_mode", "content_scale_mode",
+                                  "content_scale_factor", "scaling_3d_scale"};
+            const char *values[] = {"false", "0.0", "true", "true"};
+            const char *key = i == 48 ? "content_scale_factor" : keys[i - 42];
+            const char *value = i == 48 ? "1.0" : values[i - 42];
+            char *sql = sqlite3_mprintf("select json_set(?1,'$.start_config.%s',json(%Q),"
+                                        "'$.end_config.%s',json(%Q))", key, value, key, value);
+            EXPECT("change consistent configuration",
+                   sql && load(c->sql, sql, meta, altered, sizeof altered) &&
+                   field(c->sql, altered, "$.start_config", changed_start, sizeof changed_start));
+            sqlite3_free(sql);
+            fixture = altered;
+            shown = changed_start;
+        }
+        const char *banner = "PTM isolated Metal / Mobile / Apple M1\n";
+        if (i == 10)
+            banner = "";
+        if (i == 23)
+            banner = "Metal / Mobile / Apple M1\n";
+        if (i == 38)
+            banner = "Metal 4.0 - Forward Mobile - Using Device #0: Apple - Apple M1\n"
+                     "PTM isolated Metal / Mobile / Apple M1\n";
+        if (i == 39)
+            banner = "PTM isolated Metal / Mobile / Apple M1\n"
+                     "Metal 4.0 - Forward Mobile - Using Device #0: Apple - Apple M1\n";
+        if (i == 49)
+            banner = "PTM isolated Metal / Mobile / Apple M1\n"
+                     "PTM isolated Metal / Mobile / Apple M1\n";
         snprintf(stdout_text, sizeof stdout_text,
                  "%s%sPLUM_RTS_CONFIG %s\nPLUM_FIRST_DRAW pid=%d%s\n%s"
                  "PLUM_RTS_END %s %s saved=%s events=%d%s",
-                 banner, i == 11 ? "PLUM_FIRST_DRAW pid=7\n" : "", config_text, 7 + (i == 1),
+                 banner, i == 11 ? "PLUM_FIRST_DRAW pid=7\n" : "", shown, 7 + (i == 1),
                  i == 31 ? "\runexpected" : "", i == 21 ? "PLUM_FIRST_DRAW pid=7\n" : "",
                  i == 7 ? "complete" : "invalid", i == 7 ? "" : reason, i == 22 ? "false" : "true",
                  n + (i == 2), i == 28 ? "" : "\n");
@@ -70,7 +107,17 @@ static void smoke_envelope(context *c, const char *dir, const char *body, const 
         EXPECT("fixture stdout offsets", idx);
         fputs("seq,wall_ns,mono_ns,stream,offset,length,stored\n", idx);
         i64 mono = i == 18 ? 4000000000LL : 1000000;
-        fprintf(idx, "1,10000,%lld,0,%d,%zu,%d\n", mono, i == 30, strlen(stdout_text) - (i == 19), i != 3);
+        size_t size = strlen(stdout_text);
+        if (i == 40 || i == 46) {
+            size_t pos = (size_t)(strstr(stdout_text, "PLUM_RTS_END") - stdout_text);
+            fprintf(idx, "1,10000,%lld,0,0,%zu,1\n2,10001,%lld,0,%zu,%zu,1\n",
+                    mono, pos, 3000000020LL + (i == 40), pos, size - pos);
+        } else if (i == 47) {
+            fprintf(idx, "1,10000,9999,0,0,1,1\n2,10001,%lld,0,1,%zu,1\n", mono, size - 1);
+        } else {
+            fprintf(idx, "1,%d,%lld,0,%d,%zu,%d\n", i == 41 ? 999 : 10000, mono,
+                    i == 30, size - (i == 19), i != 3);
+        }
         EXPECT("fixture close", !fclose(idx));
         char *sql = sqlite3_mprintf(
             "delete from events;delete from attempts;"
@@ -107,16 +154,19 @@ static void smoke_envelope(context *c, const char *dir, const char *body, const 
         strlcpy(c->point, i == 35 ? "unknown" : "smoke-pace-A", sizeof c->point);
         *c->note = (ptm_smoke_note){0};
         EXPECT("no score or terminal negative", scene(c, stdout_text, fixture, dir) == 2);
-        ptm_smoke_kind expected = i ? PTM_SMOKE_UNCLASSIFIED :
+        bool coherent = i == 0 || i == 46 || i == 48;
+        ptm_smoke_kind expected = !coherent ? PTM_SMOKE_UNCLASSIFIED :
             SAME(reason, "draw_mismatch") ? PTM_SMOKE_DRAW_MISMATCH : PTM_SMOKE_FOCUS_DRIFT;
         if (c->note->kind != expected)
             fprintf(stderr, "unexpected scene note in %s, status %s, sql %s\n",
                     variants[i], c->why, sqlite3_errmsg(c->sql));
-        EXPECT(variants[i], c->note->kind == expected);
-        if (!i)
+        classified[i] = c->note->kind == expected;
+        if (coherent)
             EXPECT("rejected window remains separate", c->note->window_rejected &&
                    SAME(c->note->window_reason, "window.owner") && SAME(c->why, "window.owner"));
     }
+    for (size_t i = 0; i < COUNT(variants); ++i)
+        EXPECT(variants[i], classified[i]);
     c->end = INT64_MAX;
     printf("smoke envelopes %s focus_loss=%d variants=%zu\n", reason, lost_focus, COUNT(variants));
 }

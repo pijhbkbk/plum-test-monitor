@@ -1609,7 +1609,12 @@ static int negative_result(context *c, const char *run, const char *path, const 
 // A label is secondary evidence, never a substitute for an approved window.
 // Separately require intact byte ranges on both streams, including the draw
 // marker's final newline. A stale or partial row cannot borrow a later receipt.
-static bool smoke_index(context *c, size_t draw_offset, i64 draw, i64 out_bytes, i64 err_bytes) {
+typedef struct {
+    i64 first, last;
+} smoke_stream_range;
+
+static bool smoke_index(context *c, size_t draw_offset, i64 draw, i64 out_bytes, i64 err_bytes,
+                        smoke_stream_range *range) {
     char path[PATH_MAX], line[256];
     if (!join(path, c->dir, "index.csv") || !fresh(c, path))
         return false;
@@ -1636,14 +1641,17 @@ static bool smoke_index(context *c, size_t draw_offset, i64 draw, i64 out_bytes,
                 break;
             }
         }
-        if (!ok || *row || values[0] != ++seq || values[1] <= 0 || values[1] > c->end ||
+        // fresh() bounded the birth timestamp before this conversion.
+        if (!ok || *row || values[0] != ++seq || values[1] < c->birth * 1000 || values[1] > c->end ||
             values[2] < previous || values[3] > 1 || values[4] != bytes[values[3]] ||
             !values[5] || values[5] > 16384 || values[6] != 1) {
             ok = false;
             break;
         }
         int stream = (int)values[3];
-        previous = values[2];
+        if (seq == 1)
+            range->first = values[2];
+        range->last = previous = values[2];
         bytes[stream] += values[5];
         if (bytes[stream] > (stream ? err_bytes : out_bytes)) {
             ok = false;
@@ -1663,9 +1671,10 @@ static bool smoke_receipts(context *c, i64 draw, size_t draw_offset, const char 
                            size_t out_bytes) {
     struct stat st;
     char path[PATH_MAX];
+    smoke_stream_range range = {0};
     if (draw < c->started || draw > c->reaped || c->started <= 0 ||
         !join(path, c->dir, "stderr.log") || !regular(path) || stat(path, &st) || st.st_size < 0 ||
-        !smoke_index(c, draw_offset, draw, (i64)out_bytes, st.st_size) ||
+        !smoke_index(c, draw_offset, draw, (i64)out_bytes, st.st_size, &range) ||
         !condition(c->sql, start,
                    "json_type(?1,'$.pid')='integer' and json_type(?1,'$.vsync')='integer' and "
                    "json_type(?1,'$.max_fps')='integer' and json_type(?1,'$.thread_model')='integer' "
@@ -1673,6 +1682,9 @@ static bool smoke_receipts(context *c, i64 draw, size_t draw_offset, const char 
                    "json_type(?1,'$.caller_engine_thread_id')='integer' and "
                    "?1->>'main_engine_thread_id'>0 and json_type(?1,'$.screen')='integer' and "
                    "json_type(?1,'$.window_mode')='integer' and "
+                   "json_type(?1,'$.content_scale_mode')='integer' and "
+                   "json_type(?1,'$.content_scale_factor') in ('integer','real') and "
+                   "json_type(?1,'$.scaling_3d_scale') in ('integer','real') and "
                    "json_type(?1,'$.version.major')='integer' and "
                    "json_type(?1,'$.version.minor')='integer'"))
         return false;
@@ -1692,6 +1704,8 @@ static bool smoke_receipts(context *c, i64 draw, size_t draw_offset, const char 
         "w.boot=a.boot and b.boot=a.boot and t.boot=a.boot and l.seq<d.seq and d.seq<w.seq and "
         "w.seq<b.seq and b.seq<t.seq and l.mono_ns<=%lld and %lld<=d.mono_ns and "
         "%lld-l.mono_ns<=20000000000 and w.mono_ns<=b.mono_ns and b.mono_ns<=t.mono_ns and "
+        // EOF may follow waitpid. All chunks must precede the sealed byte counts.
+        "l.mono_ns<=%lld and %lld<=b.mono_ns and "
         "d.mono_ns<=a.reaped_ns and a.reaped_ns<=w.mono_ns and "
         "json_type(l.payload,'$.confirmed')='integer' and l.payload->>'confirmed'=1 and "
         "json_type(l.payload,'$.pid')='integer' and json_type(l.payload,'$.birth_us')='integer' "
@@ -1703,7 +1717,8 @@ static bool smoke_receipts(context *c, i64 draw, size_t draw_offset, const char 
         "json_type(b.payload,'$.err')='integer' and b.payload->>'err'=%lld and "
         "(select count(*) from events where attempt=a.id and kind in "
         "('launch','first-draw-read','waitpid','bytes','tail','signal.9','first-loss','gap'))=5",
-        c->id, c->id, c->pid, c->birth, draw, draw, draw, (i64)out_bytes, (i64)st.st_size);
+        c->id, c->id, c->pid, c->birth, draw, draw, draw, range.first, range.last,
+        (i64)out_bytes, (i64)st.st_size);
     char ok[4];
     bool accepted = sql && load(c->sql, sql, NULL, ok, sizeof ok) && SAME(ok, "1");
     sqlite3_free(sql);
@@ -1763,11 +1778,13 @@ static int scene(context *c, char *out, const char *run, const char *dir) {
             clean_lines = false;
         if (cr)
             *cr = 0;
-        if (c->note && c->raw == 256 && !stage &&
-            (!strncmp(line, "Metal ", 6) || !strncmp(line, "PTM isolated ", 13)) &&
-            smoke_device(c, start, line)) {
-            clean_lines = clean_lines && !device;
-            device = true;
+        if (c->note && c->raw == 256 &&
+            (!strncmp(line, "Metal ", 6) || !strncmp(line, "PTM isolated ", 13))) {
+            // A matching line cannot cure a second, contradictory device or domain.
+            if (stage || device || !smoke_device(c, start, line))
+                clean_lines = false;
+            else
+                device = true;
         }
         if (strstr(line, "PLUM_RTS_CONFIG")) {
             REQUIRE(stage == 0 && !strncmp(line, "PLUM_RTS_CONFIG ", 16) &&
