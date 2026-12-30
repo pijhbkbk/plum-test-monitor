@@ -37,6 +37,16 @@ static inline bool ptm_front_reply(ptm_front_slot *s, uint64_t sequence, int pid
     return true;
 }
 
+/* Capture the raw main-thread answer while the slot is still locked. The
+ * effective result below can be late even when a target was observed. */
+static inline int ptm_front_raw(const ptm_front_slot *s, int attempt, int pid, int64_t birth_us,
+                                int64_t now_ns) {
+    if (!s->pending || !s->answered || s->attempt != attempt || s->target_pid != pid ||
+        s->birth_us != birth_us || s->sampled_ns < s->start_ns || now_ns < s->sampled_ns)
+        return PTM_FRONT_UNKNOWN;
+    return s->answer;
+}
+
 static inline int ptm_front_take(ptm_front_slot *s, int attempt, int pid, int64_t birth_us,
                                  int64_t now_ns) {
     if (!s->pending)

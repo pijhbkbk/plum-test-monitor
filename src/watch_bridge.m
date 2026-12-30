@@ -199,8 +199,10 @@ static int foreground(ptm_observation *out) {
         if (pthread_cond_timedwait_relative_np(&front_ready, &front_lock, &remaining))
             break;
     }
+    long long now = ptm_watch_time();
     out->front_ns = front.sampled_ns;
-    int result = ptm_front_take(&front, id->attempt, id->pid, id->birth_us, ptm_watch_time());
+    out->front_raw = ptm_front_raw(&front, id->attempt, id->pid, id->birth_us, now);
+    int result = ptm_front_take(&front, id->attempt, id->pid, id->birth_us, now);
     pthread_mutex_unlock(&front_lock);
     return result;
 }
@@ -262,6 +264,7 @@ int ptm_watch_main(const char *root) {
 
 void ptm_watch_desktop(ptm_observation *out) {
     @autoreleasepool {
+        out->front_raw = PTM_FRONT_UNKNOWN;
         out->foreground = foreground(out);
 #ifdef PTM_FRONT_TEST
         ptm_front_test_window(out);
@@ -271,11 +274,30 @@ void ptm_watch_desktop(ptm_observation *out) {
         out->display = panel(&screen) && console();
         if (!out->display || !out->permission)
             return;
+        /* An on-screen list cannot prove destruction of an old number.
+         * Enumerate metadata only. Never retain unrelated window identities,
+         * bounds, titles or application names. A failed/empty list is unknown. */
+        out->cg_begin_ns = ptm_watch_time();
+        CGWindowListOption scope = out->observation_schema ? kCGWindowListOptionAll
+                                                           : kCGWindowListOptionOnScreenOnly;
         NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
-            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+            scope | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        bool prior_present = false;
+        bool complete = windows.count > 0;
         for (NSDictionary *window in windows) {
-            if ([window[(__bridge NSString *)kCGWindowOwnerPID] intValue] != out->owner.pid ||
-                [window[(__bridge NSString *)kCGWindowLayer] intValue] != 0)
+            NSNumber *owner = window[(__bridge NSString *)kCGWindowOwnerPID];
+            NSNumber *number = window[(__bridge NSString *)kCGWindowNumber];
+            NSNumber *level = window[(__bridge NSString *)kCGWindowLayer];
+            if (!owner || !number || !level) {
+                complete = false;
+                continue;
+            }
+            if (out->prior_id && number.intValue == out->prior_id)
+                prior_present = true;
+            if (owner.intValue != out->owner.pid || level.intValue != 0)
+                continue;
+            ++out->level_zero;
+            if (out->observation_schema && ![window[(__bridge NSString *)kCGWindowIsOnscreen] boolValue])
                 continue;
             CGRect rect;
             if (!CGRectMakeWithDictionaryRepresentation(
@@ -287,9 +309,17 @@ void ptm_watch_desktop(ptm_observation *out) {
             out->y = (int)rect.origin.y;
             out->width = (int)rect.size.width;
             out->height = (int)rect.size.height;
-            out->window_id = [window[(__bridge NSString *)kCGWindowNumber] intValue];
+            out->window_id = number.intValue;
             ++out->onsite;
         }
+        out->cg_end_ns = ptm_watch_time();
+        if (complete && out->onsite == 1 && out->level_zero == 1 && out->window_id > 0 &&
+            (!out->prior_id || out->window_id == out->prior_id))
+            out->surface = 1;
+        else if (prior_present || out->level_zero)
+            out->surface = 2;
+        else if (complete && out->prior_id)
+            out->surface = 0;
     }
 }
 

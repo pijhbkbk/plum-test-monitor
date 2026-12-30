@@ -1,5 +1,6 @@
 #include "window_io.h"
 #include "watch.h"
+#include "watch_observation.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -95,7 +96,7 @@ static bool take(ptm_window_writer *w, packet *out) {
 // The early indication is still based on an actual observation after the
 // corresponding marker. A delayed disk write cannot reset the eight seconds.
 static int early(const char *root, sqlite3 *reader, sink *s, const ptm_observation *r) {
-    if (s->ready || r->window_id <= 0 || r->focused != 1 || r->permission != 1 || r->display != 1 ||
+    if (s->ready || (r->observation_schema && !ptm_observation_visible(r)) || r->window_id <= 0 || r->focused != 1 || r->permission != 1 || r->display != 1 ||
         r->onsite != 1 || r->width != 640 || r->height < 400 || r->height > 460)
         return 0;
     sqlite3_stmt *q = NULL;
@@ -135,7 +136,7 @@ static bool append(const char *root, sqlite3 *reader, sink *s, const packet *p) 
             return false;
         CC_SHA256_Init(&s->hash);
     }
-    char line[1024];
+    char line[1280];
     int n = ptm_window_line(r, line, sizeof line);
     if ((r->front_schema && (r->front_seq != p->number || r->begin_ns < r->owner.launch_ns ||
                              r->begin_ns <= s->last)) ||

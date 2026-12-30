@@ -24,7 +24,7 @@ static int commit(watch_run *run, service services[], ptm_readiness *state, ptm_
     }
     int core_ok = receive_core(services, gates, rows, replies);
     ptm_permission_view auth;
-    ptm_access_reason auth_status = ptm_access_read(&run->access, ptm_watch_time(), &auth);
+    ptm_access_reason auth_status = ptm_access_observe(&run->access, ptm_watch_time(), &auth);
     int permission = auth_status == PTM_ACCESS_OK;
     ptm_conditions *sample = &rows[CORE].conditions;
     long long valid_at = ptm_watch_time();
@@ -41,6 +41,11 @@ static int commit(watch_run *run, service services[], ptm_readiness *state, ptm_
     ptm_reply done = replies[CORE];
     done.queued_ns = done.created_ns = begin;
     done.identity_ns = valid_at;
+    if (permission && !ptm_access_same(&run->access, ptm_watch_time(), &auth)) {
+        permission = 0;
+        complete = false;
+        auth_status = PTM_ACCESS_UNSTABLE;
+    }
     done.committed_ns = ptm_watch_time();
     ptm_gate_update(&core, done.committed_ns, &done, complete ? PTM_WAIT : PTM_LOST);
     if (core.status == PTM_WAIT)
@@ -114,12 +119,13 @@ static int commit(watch_run *run, service services[], ptm_readiness *state, ptm_
             run,
             "{\"kind\":\"service-gate\",\"worker\":%d,\"generation\":%llu,\"planned_ns\":%lld,"
             "\"permission_generation\":%llu,\"permission_inflight\":%llu,\"permission_state\":\"%s\","
+            "\"access_schema\":2,\"source_start_ns\":%lld,\"published_ns\":%lld,"
             "\"stamp_ns\":%lld,\"table_decode_ns\":%lld,\"table_identity_ns\":%lld,"
             "\"sent_meta\":%llu,\"consumed_meta\":%llu,\"stale_replies\":%u,"
             "\"malformed_replies\":%u,\"busy_skips\":%u}\n",
             getpid(), generation, scheduled, auth.completed,
             auth.requested != auth.completed ? auth.requested : 0ULL, ptm_access_label(auth_status),
-            auth.stamp_ns, (long long)replies[TABLE].decoded_ns, (long long)replies[TABLE].identity_ns,
+            auth.source_start_ns, auth.published_ns, auth.stamp_ns, (long long)replies[TABLE].decoded_ns, (long long)replies[TABLE].identity_ns,
             PTM_META_COUNTERS(run), services[0].stale_packets + services[1].stale_packets,
             services[0].short_packets + services[1].short_packets,
             services[0].overrun + services[1].overrun))

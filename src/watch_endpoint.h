@@ -2,6 +2,7 @@
 #define PTM_WATCH_ENDPOINT_H
 #include "front_sample.h"
 #include "watch_internal.h"
+#include "watch_observation.h"
 #include <string.h>
 
 /* All values are on the same CLOCK_MONOTONIC_RAW timeline. receipt_ns
@@ -15,9 +16,37 @@ typedef struct {
     unsigned count, bad_sequence;
     int id, x, y, width, height;
     bool invalid, before, crossed, candidate, different, evidence, abnormal;
+    // Only set by an independent reader of the versioned endpoint evidence.
+    int observation_schema, scene_focused, scene_drawable;
+    long long endpoint_lower_ns, last_due_ns;
+    ptm_observation permission_source;
+    ptm_instance owner;
 } ptm_segment;
 static inline void ptm_segment_sample(ptm_segment *s, const ptm_observation *a) {
     const long long t = a->mono_ns;
+    if (s->observation_schema != a->observation_schema)
+        s->invalid = true;
+    if (s->observation_schema) {
+        if (!s->count)
+            s->owner = a->owner;
+        if (s->draw_ns <= 0 || !ptm_observation_valid(a) || a->owner.pid <= 1 || a->owner.attempt <= 0 ||
+            a->owner.birth_us <= 0 || a->owner.launch_ns <= 0 || a->begin_ns < a->owner.launch_ns ||
+            s->owner.pid != a->owner.pid || s->owner.birth_us != a->owner.birth_us ||
+            s->owner.launch_ns != a->owner.launch_ns || s->owner.attempt != a->owner.attempt ||
+            s->owner.fixture != a->owner.fixture || !a->owner.run[0] ||
+            strncmp(s->owner.run, a->owner.run, sizeof s->owner.run) ||
+            (s->last_due_ns && (a->due_ns <= s->last_due_ns ||
+                                (a->due_ns - s->last_due_ns) % PTM_WINDOW_PERIOD_NS)))
+            s->invalid = true;
+        if (s->invalid)
+            return;
+        s->last_due_ns = a->due_ns;
+        if (!ptm_permission_follows(&s->permission_source, a) ||
+            (t >= s->draw_ns && s->id && a->prior_id != s->id))
+            s->invalid = true;
+        if (a->permission_generation)
+            s->permission_source = *a;
+    }
     const bool qualified = a->foreground == PTM_FRONT_TARGET && a->focused == 1 && a->permission == 1 &&
                            a->display == 1 && a->key_window == PTM_FRONT_UNKNOWN;
     const bool interval = a->begin_ns > 0 && t >= a->begin_ns && t - a->begin_ns <= 240 * PTM_MS;
@@ -56,8 +85,9 @@ static inline void ptm_segment_sample(ptm_segment *s, const ptm_observation *a) 
         s->bad_sequence = a->front_seq;
         s->bad_begin_ns = a->begin_ns;
         s->bad_end_ns = t;
-        s->before = t < s->receipt_ns;
-        s->crossed = a->begin_ns <= s->receipt_ns && t >= s->receipt_ns;
+        long long lower = s->observation_schema ? s->endpoint_lower_ns : s->receipt_ns;
+        s->before = t < lower;
+        s->crossed = a->begin_ns <= s->receipt_ns && t >= lower;
         s->candidate = gone && s->positive_lower_ns > s->receipt_ns && a->begin_ns > s->receipt_ns;
         if (gone)
             s->absent_ns = a->cg_end_ns;
@@ -66,6 +96,12 @@ static inline void ptm_segment_sample(ptm_segment *s, const ptm_observation *a) 
         s->different = true;
 }
 static inline const char *ptm_segment_class(const ptm_segment *s, bool full) {
+    if (s->observation_schema &&
+        (s->invalid || s->draw_ns <= 0 || s->owner.launch_ns <= 0 ||
+         s->observation_schema != 1 || s->scene_focused != 1 || s->scene_drawable != 1 ||
+         s->endpoint_lower_ns < s->draw_ns || s->endpoint_lower_ns > s->receipt_ns ||
+         s->owner.launch_ns > s->draw_ns || s->draw_ns - s->owner.launch_ns > 20 * PTM_SECOND))
+        return "unproven";
     if (!s->evidence || s->invalid || s->draw_ns <= 0 || s->receipt_ns < s->draw_ns ||
         s->receipt_ns > s->reap_ns || s->reap_ns < s->previous_ns)
         return "unproven";

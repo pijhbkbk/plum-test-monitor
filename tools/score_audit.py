@@ -436,13 +436,52 @@ def launches_at_cutoff(manifest, attempts, steps, processes, bindings, events):
 WINDOW_FIELDS = {"attempt", "fixture", "pid", "birth_us", "mono_ns", "focused", "permission",
                  "screen_ok", "onscreen", "window_id", "x", "y", "width", "height"}
 FRONT_FIELDS = {"front_schema", "front_seq", "begin_ns", "front_ns", "foreground", "key_window"}
+OBSERVATION_FIELDS = {"observation_schema", "front_raw", "due_ns", "arrived_ns", "cg_begin_ns",
+                      "cg_end_ns", "prior_id", "surface", "level_zero", "permission_generation",
+                      "permit_start_ns", "permit_return_ns", "permit_publish_ns"}
+
+
+def check_observation(w, previous_due, previous_arrival):
+    """Recompute the effective projection from the original foreground and timing."""
+    start, stop, due = w["begin_ns"], w["mono_ns"], w["due_ns"]
+    raw = w["front_raw"]
+    need(w["observation_schema"] == 1 and raw in (-1, 0, 1) and (w["front_ns"] or raw == -1)
+         and w["foreground"] == (-2 if stop - start > 240_000_000 else raw), "foreground projection")
+    need(0 < due <= start < due + 50_000_000 and stop <= w["arrived_ns"] < 2**63
+         and previous_arrival <= w["arrived_ns"] and (not previous_due or
+         (due > previous_due and (due - previous_due) % 50_000_000 == 0)), "window phase")
+    generation = w["permission_generation"]
+    requested, returned, published = (w[k] for k in ("permit_start_ns", "permit_return_ns", "permit_publish_ns"))
+    if w["permission"] or any((generation, requested, returned, published)):
+        need(0 < generation < 2**63 and 0 < requested <= returned <= published <= start and
+             published - requested <= 240_000_000 and (not w["permission"] or
+             stop - returned <= 5_500_000_000), "permission source")
+    site, surface, count = w["onscreen"], w["surface"], w["level_zero"]
+    prior, current = w["prior_id"], w["window_id"]
+    need(0 <= prior < 2**31 and site <= count < 2**31 and surface in (-1, 0, 1, 2),
+         "window candidates")
+    lo, hi = w["cg_begin_ns"], w["cg_end_ns"]
+    if not lo and not hi:
+        need(surface == -1 and not (site or current or count), "missing window query")
+    else:
+        need(start <= lo <= hi <= stop, "window query")
+        if surface == 0:
+            need(prior > 0 and not (site or current or count), "unconfirmed disappearance")
+        if surface == 1:
+            need(site == count == 1 and current > 0 and prior in (0, current), "changed window")
 
 
 def check_windows(path, manifest, a, launch, draw_event, *, qualified=False, identity=None):
     """Validate provenance even when no proof is expected. Missing data stays missing."""
     upgraded = manifest.get("front_schema") == 2
+    detailed = "observation_schema" in manifest
+    if detailed:
+        need(upgraded and type(manifest["observation_schema"]) is int and
+             manifest["observation_schema"] == 1, "unknown observation schema")
     private = manifest["private"]
-    fields = WINDOW_FIELDS | (FRONT_FIELDS if upgraded else set())
+    fields = WINDOW_FIELDS | (FRONT_FIELDS if upgraded else set()) | (OBSERVATION_FIELDS if detailed else set())
+    previous_due = previous_arrival = 0
+    permit = None
     clock_fields = {"clock_dev", "clock_ino"} if private else {"clock_match"}
     lower = launch["mono_ns"] if launch else int(a["started_mono"])
     upper = int(a["reaped_ns"] or 0)
@@ -497,7 +536,20 @@ def check_windows(path, manifest, a, launch, draw_event, *, qualified=False, ide
                  and front in (-2, -1, 0, 1) and (front < 0 or sample > 0) and
                  (front == -2) == (t - begin > 240_000_000) and
                  w["focused"] == int(front == 1) and w["key_window"] == -1, "front observation")
+        if detailed:
+            check_observation(w, previous_due, previous_arrival)
+            previous_due, previous_arrival = w["due_ns"], w["arrived_ns"]
+            if w["permission_generation"]:
+                next_permit = tuple(w[k] for k in ("permission_generation", "permit_start_ns",
+                                                   "permit_return_ns", "permit_publish_ns"))
+                if permit:
+                    need(next_permit == permit or (next_permit[0] > permit[0] and
+                         next_permit[1] >= permit[3]), "replaced permission source")
+                permit = next_permit
         if draw is not None and t >= draw:
+            if detailed:
+                need(w["surface"] == 1 and (geometry is None or w["prior_id"] == geometry[0]),
+                     "original window identity")
             rect = tuple(w[k] for k in ("window_id", "x", "y", "width", "height"))
             need(w["focused"] == w["permission"] == w["screen_ok"] == w["onscreen"] == 1 and
                  w["window_id"] > 0 and w["width"] == 640 and 400 <= w["height"] <= 460,
@@ -539,6 +591,9 @@ def verify_assembly(directory, manifest, steps, attempts, events):
          ("window_queue" not in manifest or (type(manifest["window_queue"]) is int and
                                              manifest["window_queue"] in (0, 1))) and
          manifest["private"] in (0, 1) and
+         ("observation_schema" not in manifest or
+          (type(manifest["observation_schema"]) is int and manifest["observation_schema"] == 1
+           and manifest.get("front_schema") == 2)) and
          ("front_schema" not in manifest or (type(manifest["front_schema"]) is int and
                                              manifest["front_schema"] == 2)), "projection schema")
     need(plan["profile"]["revision"] == "r10-ptm-2" and

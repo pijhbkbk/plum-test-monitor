@@ -12,6 +12,8 @@ void ptm_assembly_schema(void) {
             "insert into run_facts values('window_queue','1');"
             "insert into run_facts values('timing_schema','1');"
             "insert into run_facts values('front_schema','2');"
+            "insert into run_facts values('observation_schema','1');"
+            "create index watch_launch_lookup on events(attempt) where kind='launch';"
             "create table assembly_jobs(job integer primary key, state text not null, "
             "supervisor integer,birth integer,boot text,started_ns integer,finished_ns integer,"
             "reason text,sha text,private_sha text,origin integer,proof text,pck text);"

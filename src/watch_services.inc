@@ -32,9 +32,9 @@ static int channels(int pair[2]) {
 
 /* Preflight runs independently. An expired query cannot retain or renew
  * permission. A health commit never waits for the preflight API. */
-static int permission_current(const watch_run *run, long long now) {
+static int permission_current(watch_run *run, long long now) {
     ptm_permission_view v;
-    return ptm_access_read(&run->access, now, &v) == PTM_ACCESS_OK;
+    return ptm_access_observe(&run->access, now, &v) == PTM_ACCESS_OK;
 }
 
 // Issuance is periodic, independent of API duration. The single initial phase
@@ -83,14 +83,19 @@ static void preflight(watch_run *run) {
                            .complete = true};
         reply.committed_ns = ptm_watch_time();
         int ok = ptm_gate_update(&gate, reply.committed_ns, &reply, PTM_WAIT) == PTM_ACCEPT;
-        if (!ptm_access_finish(&run->access, gen, end, granted, ok)) {
+        if (!ptm_access_stage(&run->access, gen, end, granted, ok)) {
             atomic_store(&run->failed, 1);
             break;
         }
         long long published = ptm_watch_time();
+        if (!ptm_access_commit(&run->access, gen, published)) {
+            atomic_store(&run->failed, 1);
+            break;
+        }
+        ok = atomic_load(&run->access.fresh);
         // A native permission return is a local endpoint, not a socket reply.
         if (timing(run,
-                   "{\"kind\":\"permission\",\"fixture\":%d,\"worker\":%d,\"generation\":%llu,"
+                   "{\"kind\":\"permission\",\"access_schema\":2,\"fixture\":%d,\"worker\":%d,\"generation\":%llu,"
                    "\"planned_ns\":%lld,\"start_ns\":%lld,\"call_ns\":%lld,\"end_ns\":%lld,"
                    "\"decision_ns\":%lld,\"deadline_ns\":%lld,\"published_ns\":%lld,"
                    "\"fresh\":%d,\"access\":%d,\"valid_until_ns\":%lld,\"state\":\"%s\"}\n",
@@ -99,12 +104,18 @@ static void preflight(watch_run *run) {
                    ok && granted == 1 ? end + PTM_HEALTH_LIMIT_NS : 0LL,
                    ptm_access_label(!ok            ? PTM_ACCESS_LATE
                                     : granted == 1 ? PTM_ACCESS_OK
-                                                   : PTM_ACCESS_DENIED)))
+                                    : granted == 0 ? PTM_ACCESS_DENIED
+                                                   : PTM_ACCESS_MISSING)))
             atomic_store(&run->failed, 1);
         previous = start;
-        due += PTM_HEALTH_PERIOD_NS;
-        if (due <= end)
-            due = end + PTM_HEALTH_PERIOD_NS;
+        long long missed = 0;
+        due = ptm_next_sample(due, ptm_watch_time(), &missed);
+        if (!due || (missed && timing(run, "{\"kind\":\"schedule-gap\",\"channel\":\"permission\","
+                                         "\"generation\":%llu,\"missed\":%lld,\"next_ns\":%lld}\n",
+                                      gen, missed, due))) {
+            atomic_store(&run->failed, 1);
+            break;
+        }
     }
 }
 
@@ -117,9 +128,10 @@ static void *observe(void *context) {
         exchange row = {0};
         if (recv(p.fd, &row, sizeof row, 0) != sizeof row)
             continue;
+        long long call_ns = 0, done_ns = 0;
         if (row.request != 1) {
             ptm_trace_begin(&s->trace, row.generation, row.request, row.sent_ns, ptm_watch_time());
-            long long call_ns = ptm_watch_time();
+            call_ns = ptm_watch_time();
             if (s->role == TABLE) {
                 pid_t pids[8192];
                 int bytes = proc_listpids(PROC_ALL_PIDS, 0, pids, sizeof pids);
@@ -136,21 +148,15 @@ static void *observe(void *context) {
             } else {
                 ptm_watch_environment(&row.conditions);
             }
-            long long done_ns = ptm_watch_time();
+            done_ns = ptm_watch_time();
             ptm_trace_end(&s->trace, done_ns);
-            // A late completion is retained separately from the closed request.
-            long long *t = row.conditions.probe_ns;
-            if (timing(s->run,
-                       "{\"kind\":\"service\",\"worker\":%d,\"lane\":%d,\"generation\":%llu,"
-                       "\"request\":%llu,\"sent_ns\":%lld,\"call_ns\":%lld,\"return_ns\":%lld,"
-                       "\"display_ns\":%lld,\"session_ns\":%lld,\"idle_ns\":%lld,\"power_ns\":%lld,"
-                       "\"vm_ns\":%lld,\"ws_ns\":%lld}\n",
-                       getpid(), s->role, row.generation, row.request, row.sent_ns, call_ns, done_ns,
-                       t[0], t[1], t[2], t[3], t[4], t[5]))
-                atomic_store(&s->run->failed, 1);
         }
-        if (send(p.fd, &row, sizeof row, 0) != sizeof row) {
-            int issue = errno;
+        /* Return the bounded observation first. Journal formatting and a
+         * delayed writer have no place in the observation deadline. */
+        bool sent = send(p.fd, &row, sizeof row, 0) == sizeof row;
+        int issue = sent ? 0 : errno;
+        long long send_end = ptm_watch_time();
+        if (!sent) {
             if (s->role != TABLE || row.request == 1 ||
                 timing(s->run,
                        "{\"kind\":\"table-send-gap\",\"worker\":%d,"
@@ -158,8 +164,19 @@ static void *observe(void *context) {
                        getpid(), row.generation, issue, ptm_watch_time()))
                 atomic_store(&s->run->failed, 1);
         }
-        if (row.request != 1)
+        if (row.request != 1) {
             atomic_store(&s->outstanding, 0);
+            // A late completion is retained separately from the closed request.
+            long long *t = row.conditions.probe_ns;
+            if (timing(s->run,
+                       "{\"kind\":\"service\",\"worker\":%d,\"lane\":%d,\"generation\":%llu,"
+                       "\"request\":%llu,\"sent_ns\":%lld,\"call_ns\":%lld,\"return_ns\":%lld,"
+                       "\"display_ns\":%lld,\"session_ns\":%lld,\"idle_ns\":%lld,\"power_ns\":%lld,"
+                       "\"vm_ns\":%lld,\"ws_ns\":%lld,\"send_end_ns\":%lld,\"sent\":%d}\n",
+                       getpid(), s->role, row.generation, row.request, row.sent_ns, call_ns, done_ns,
+                       t[0], t[1], t[2], t[3], t[4], t[5], send_end, sent))
+                atomic_store(&s->run->failed, 1);
+        }
         if (s->role == PERMISSION) {
             preflight(s->run);
             break;

@@ -1,5 +1,6 @@
 #include "watch.h"
 #include "front_sample.h"
+#include "watch_observation.h"
 #include "window_io.h"
 #include "watch_internal.h"
 #include <errno.h>
@@ -158,14 +159,48 @@ int ptm_ready_update(ptm_readiness *r, const ptm_gate *core, bool protected, boo
     return r->qualified;
 }
 
+/* Observation extensions must be selected by the ledger, never by a row.
+ * An absent version is historical. A malformed or duplicate value is not. */
+int ptm_observation_schema(sqlite3 *reader) {
+    const char *sql = "select value from run_facts where key='observation_schema'";
+    sqlite3_stmt *q = NULL;
+    int result = -1;
+    const char *exists = "select count(*) from sqlite_schema where type='table' and name='run_facts'";
+    if (sqlite3_prepare_v2(reader, exists, -1, &q, NULL) != SQLITE_OK)
+        return -1;
+    int present = sqlite3_step(q) == SQLITE_ROW ? sqlite3_column_int(q, 0) : -1;
+    if (sqlite3_finalize(q) != SQLITE_OK || present < 0)
+        return -1;
+    if (!present)
+        return 0;
+    q = NULL;
+    if (sqlite3_prepare_v2(reader, sql, -1, &q, NULL) == SQLITE_OK) {
+        int rc = sqlite3_step(q);
+        if (rc == SQLITE_DONE)
+            result = 0;
+        else if (rc == SQLITE_ROW && sqlite3_column_type(q, 0) == SQLITE_TEXT &&
+                 sqlite3_column_bytes(q, 0) == 1 && sqlite3_column_text(q, 0)[0] == '1' &&
+                 sqlite3_step(q) == SQLITE_DONE)
+            result = 1;
+    }
+    return sqlite3_finalize(q) == SQLITE_OK ? result : -1;
+}
+
 /* An attempt is observable while live. Final verification also requires
  * a recorded wait and the launch event from this exact ledger. */
 int ptm_instance_lookup(sqlite3 *db, int id, ptm_instance *p) {
     const char *query =
         "select c.run,a.id,a.pid,a.birth,e.mono_ns,coalesce(a.reaped_ns,0),p.body->>'adapter' "
-        "from control c,plan p,attempts a join events e on a.id=e.attempt and e.kind='launch' "
-        "where ((?1=0 and a.phase='live') or a.id=?1) and a.boot=c.boot "
-        "and e.boot=c.boot and e.detail->>'pid'=a.pid and e.detail->>'birth_us'=a.birth limit 2";
+        /* SQLite can reorder filters. Guard the operand of every JSON expression
+         * itself, including under a different query plan or a mixed text log. */
+        "from control c,plan p,attempts a join (select attempt,mono_ns,boot,"
+        "case when kind='launch' and json_valid(detail) then detail else '{}' end as facts "
+        "from events where kind='launch') e on a.id=e.attempt "
+        "where ((?1=0 and a.phase='live') or a.id=?1) and a.boot=c.boot and e.boot=c.boot "
+        "and json_type(e.facts,'$.pid')='integer' and json_type(e.facts,'$.birth_us')='integer' "
+        "and e.facts->>'pid'=a.pid and e.facts->>'birth_us'=a.birth "
+        "and (select count(*) from json_each(e.facts) where key in ('pid','birth_us'))=2 "
+        "and (select count(*) from events where attempt=a.id and kind='launch')=1 limit 2";
     sqlite3_stmt *q = NULL;
     if (sqlite3_prepare_v2(db, query, -1, &q, NULL) != SQLITE_OK)
         return -1;
@@ -179,6 +214,7 @@ int ptm_instance_lookup(sqlite3 *db, int id, ptm_instance *p) {
             (!strcmp(domain, "metal_fixture") || !strcmp(domain, "godot_metal_ac_v1"))) {
             strlcpy(p->run, run, sizeof p->run);
             p->front_schema = 0;
+            p->observation_schema = 0;
             p->attempt = sqlite3_column_int(q, 1);
             p->pid = sqlite3_column_int(q, 2);
             p->birth_us = sqlite3_column_int64(q, 3);
@@ -201,6 +237,8 @@ static bool valid_fields(const ptm_observation *r) {
         (r->permission != 0 && r->permission != 1) ||
         (r->display != 0 && r->display != 1) || r->onsite < 0)
         return false;
+    if (r->observation_schema && !ptm_observation_valid(r))
+        return false;
     if (!r->front_schema)
         return true; // Original M3.1 shape.
     return r->front_schema == 2 && r->front_seq && r->begin_ns > 0 &&
@@ -215,7 +253,7 @@ static bool valid_fields(const ptm_observation *r) {
 int ptm_window_line(const ptm_observation *r, char *text, size_t cap) {
     if (!valid_fields(r))
         return -1;
-    char extra[256] = "";
+    char extra[768] = "";
     if (r->front_schema) {
         int n = snprintf(extra, sizeof extra,
                          ",\"front_schema\":2,\"front_seq\":%u,\"begin_ns\":%lld,"
@@ -223,6 +261,20 @@ int ptm_window_line(const ptm_observation *r, char *text, size_t cap) {
                          r->front_seq, r->begin_ns, r->front_ns, r->foreground, r->key_window);
         if (n < 0 || (size_t)n >= sizeof extra)
             return -1;
+        if (r->observation_schema) {
+            size_t left = sizeof extra - (size_t)n;
+            int k = snprintf(extra + n, left,
+                             ",\"observation_schema\":1,\"front_raw\":%d,\"due_ns\":%lld,"
+                             "\"arrived_ns\":%lld,\"cg_begin_ns\":%lld,\"cg_end_ns\":%lld,"
+                             "\"prior_id\":%d,\"surface\":%d,\"level_zero\":%d,"
+                             "\"permission_generation\":%lld,\"permit_start_ns\":%lld,"
+                             "\"permit_return_ns\":%lld,\"permit_publish_ns\":%lld",
+                             r->front_raw, r->due_ns, r->arrived_ns, r->cg_begin_ns, r->cg_end_ns,
+                             r->prior_id, r->surface, r->level_zero, r->permission_generation,
+                             r->permit_start_ns, r->permit_return_ns, r->permit_publish_ns);
+            if (k < 0 || (size_t)k >= left)
+                return -1;
+        }
     }
     int len = snprintf(text, cap,
                        "{\"run\":\"%s\",\"attempt\":%d,\"fixture\":%d,\"pid\":%d,\"birth_us\":%lld,"
@@ -237,7 +289,7 @@ int ptm_window_line(const ptm_observation *r, char *text, size_t cap) {
 }
 
 int ptm_write_window(const char *root, const ptm_observation *r) {
-    char path[PATH_MAX], text[640];
+    char path[PATH_MAX], text[1280];
     if (snprintf(path, sizeof path, "%s/watch/windows/%d.jsonl", root, r->owner.attempt) >= PATH_MAX)
         return -1;
     int len = ptm_window_line(r, text, sizeof text);
@@ -302,6 +354,21 @@ static int decode(const char *line, ptm_observation *r) {
         FIELD(front_ns, front_ns, 0, LLONG_MAX);
         FIELD(foreground, foreground, PTM_FRONT_LATE, PTM_FRONT_TARGET);
         FIELD(key_window, key_window, PTM_FRONT_UNKNOWN, PTM_FRONT_UNKNOWN);
+        if (!strncmp(at, ",\"observation_schema\":", sizeof ",\"observation_schema\":" - 1)) {
+            FIELD(observation_schema, observation_schema, 1, 1);
+            FIELD(front_raw, front_raw, PTM_FRONT_UNKNOWN, PTM_FRONT_TARGET);
+            FIELD(due_ns, due_ns, 1, LLONG_MAX);
+            FIELD(arrived_ns, arrived_ns, 1, LLONG_MAX);
+            FIELD(cg_begin_ns, cg_begin_ns, 0, LLONG_MAX);
+            FIELD(cg_end_ns, cg_end_ns, 0, LLONG_MAX);
+            FIELD(prior_id, prior_id, 0, INT_MAX);
+            FIELD(surface, surface, -1, 2);
+            FIELD(level_zero, level_zero, 0, INT_MAX);
+            FIELD(permission_generation, permission_generation, 0, LLONG_MAX);
+            FIELD(permit_start_ns, permit_start_ns, 0, LLONG_MAX);
+            FIELD(permit_return_ns, permit_return_ns, 0, LLONG_MAX);
+            FIELD(permit_publish_ns, permit_publish_ns, 0, LLONG_MAX);
+        }
     }
 #undef FIELD
     const char *keys[] = {",\"clock_dev\":", ",\"clock_ino\":"};
@@ -320,12 +387,12 @@ static int decode(const char *line, ptm_observation *r) {
     }
     if (strcmp(at, "}\n"))
         return -1;
-    char exact[640];
+    char exact[1280];
     return ptm_window_line(r, exact, sizeof exact) > 0 && !strcmp(line, exact) ? 0 : -1;
 }
 
 char *ptm_public_windows(const char *root, int id, long long dev, long long ino, size_t *count) {
-    char path[PATH_MAX], line[640], *data = NULL;
+    char path[PATH_MAX], line[1280], *data = NULL;
     if (snprintf(path, sizeof path, "%s/watch/windows/%d.jsonl", root, id) >= PATH_MAX)
         return NULL;
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -367,7 +434,7 @@ char *ptm_public_windows(const char *root, int id, long long dev, long long ino,
 
 int ptm_verify_windows(const char *root, const ptm_instance *id, long long draw, const char *clock_path,
                        char *why, size_t cap) {
-    char path[PATH_MAX], line[640];
+    char path[PATH_MAX], line[1280];
     if (snprintf(path, sizeof path, "%s/watch/windows/%d.jsonl", root, id->attempt) >= PATH_MAX)
         return answer(1, "window.path", why, cap);
     bool clock_only = clock_path != NULL;
@@ -394,8 +461,8 @@ int ptm_verify_windows(const char *root, const ptm_instance *id, long long draw,
         return answer(1, "window.missing", why, cap);
     }
     ptm_window window = {.launch_ns = id->launch_ns};
-    ptm_observation first = {0};
-    long long previous = 0;
+    ptm_observation first = {0}, source = {0};
+    long long previous = 0, previous_due = 0, previous_arrival = 0;
     int mapped = 0, schema = id->front_schema;
     unsigned expected = 0;
     const char *error = NULL;
@@ -407,12 +474,20 @@ int ptm_verify_windows(const char *root, const ptm_instance *id, long long draw,
             id->birth_us != r.owner.birth_us || r.mono_ns < id->launch_ns ||
             r.mono_ns > id->end_ns || r.mono_ns <= previous ||
             ((schema || expected > 1) && schema != r.front_schema) ||
+            r.observation_schema != id->observation_schema ||
+            (r.observation_schema && (r.arrived_ns < previous_arrival || !ptm_permission_follows(&source, &r) ||
+              (previous_due && (r.due_ns <= previous_due ||
+                                (r.due_ns - previous_due) % PTM_WINDOW_PERIOD_NS)))) ||
             (r.front_schema && (r.front_seq != expected || r.begin_ns < id->launch_ns ||
                                 r.begin_ns <= previous))) {
             error = "window.stale-or-partial";
             break;
         }
         schema = r.front_schema;
+        previous_due = r.due_ns;
+        previous_arrival = r.arrived_ns;
+        if (r.permission_generation)
+            source = r;
         if (r.clock_inode && r.clock_device) {
             if (clock_only && (synthetic_clock ? (r.clock_device != 1 || r.clock_inode != 1)
                                                : ((uint32_t)extension.st_dev != r.clock_device ||
@@ -430,6 +505,8 @@ int ptm_verify_windows(const char *root, const ptm_instance *id, long long draw,
                 ptm_window_update(&window, draw, r.focused == 1, true, false);
             if (r.focused != 1 || r.display != 1 || r.permission != 1 || r.onsite != 1 ||
                 r.window_id <= 0 || r.width != 640 || r.height < 400 || r.height > 460 ||
+                (r.observation_schema && (!ptm_observation_visible(&r) ||
+                    (first.window_id && r.prior_id != first.window_id))) ||
                 (first.window_id &&
                  (r.window_id != first.window_id || r.x != first.x || r.y != first.y ||
                   r.height != first.height || r.mono_ns - previous > 240 * PTM_MS)) ||
@@ -483,6 +560,11 @@ static int verify(const char *root, int attempt, int fixture, long long draw, co
                 rc = -1;
         }
         sqlite3_finalize(q);
+    }
+    if (!rc) {
+        owner.observation_schema = ptm_observation_schema(reader);
+        if (owner.observation_schema < 0 || (owner.observation_schema && owner.front_schema != 2))
+            rc = -1;
     }
     sqlite3_close(reader);
     if (rc || owner.fixture != fixture || owner.end_ns <= owner.launch_ns)

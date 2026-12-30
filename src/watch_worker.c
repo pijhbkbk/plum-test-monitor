@@ -30,6 +30,8 @@
 
 #include "watch_journal.h"
 #include "watch_permission.h"
+#include "watch_reader.h"
+#include "watch_observation.h"
 typedef struct {
     char root[PATH_MAX], output[PATH_MAX], run[37], nonce[37];
     int fixture, ws;
@@ -39,6 +41,8 @@ typedef struct {
     ptm_permission_slot access;
     ptm_journal *journal;
     ptm_delivery markers;
+    ptm_reader_flow flows[3];
+    atomic_ullong sent_meta, consumed_meta;
 #ifdef PTM_WATCH_TEST
     unsigned preflight_delay_us;
     int test_next_attempt;
@@ -90,7 +94,7 @@ static int append_record(const char *name, const char *format, ...) {
     return close(fd) || !ok ? -1 : 0;
 }
 
-#define PTM_META_COUNTERS(r) 0ULL,0ULL
+#define PTM_META_COUNTERS(r) atomic_load(&(r)->sent_meta), atomic_load(&(r)->consumed_meta)
 // Test-level direct calls may run without a journal. Live service threads
 // are started only after the controller has opened the bounded timing writer.
 #define timing(r,...) ((r)->journal ? ptm_journal_add((r)->journal,__VA_ARGS__) : \
@@ -241,7 +245,7 @@ int ptm_watch_mapping(pid_t pid, const char *name, unsigned long long *dev, unsi
     return 0;
 }
 
-static int permission_current(const watch_run *run, long long now);
+static int permission_current(watch_run *run, long long now);
 
 static void *observe_windows(void *context) {
     watch_run *run = context;
@@ -252,6 +256,12 @@ static void *observe_windows(void *context) {
         return NULL;
     }
     sqlite3_busy_timeout(reader, 30);
+    int schema = ptm_observation_schema(reader);
+    if (schema < 0) {
+        atomic_store(&run->failed, 1);
+        sqlite3_close(reader);
+        return NULL;
+    }
     ptm_window_writer *writer = ptm_window_start(run->root, &run->failed);
     if (!writer) {
         sqlite3_close(reader);
@@ -261,8 +271,22 @@ static void *observe_windows(void *context) {
     ptm_instance active = {0};
     unsigned count = 0;
     unsigned long long dev = 0, ino = 0;
+    long long due = 0;
+    int prior = 0;
     while (!atomic_load(&run->stopping) && !atomic_load(&run->failed)) {
-        ptm_observation row = {0};
+        if (schema && due) {
+            long long now = ptm_watch_time();
+            if (now < due) {
+                atomic_store(&run->failed, 1);
+                break;
+            }
+            if (now - due < PTM_WINDOW_PERIOD_NS) {
+                long long left = PTM_WINDOW_PERIOD_NS - (now - due);
+                usleep((useconds_t)((left + 999) / 1000));
+                continue;
+            }
+        }
+        ptm_observation row = {.observation_schema = schema, .surface = -1, .front_raw = PTM_FRONT_UNKNOWN};
         bool live = !ptm_instance_lookup(reader, 0, &row.owner) && !row.owner.end_ns &&
                     ptm_watch_birth(row.owner.pid) == row.owner.birth_us;
         // Losing a lookup is not an EOF. Only the direct parent's recorded
@@ -281,26 +305,46 @@ static void *observe_windows(void *context) {
         }
         if (live) {
             atomic_store(&run->attempt, row.owner.attempt);
-            if (!active.attempt)
+            if (!active.attempt) {
                 dev = ino = 0;
+                prior = 0;
+                due = 0;
+            }
+            row.prior_id = prior;
             row.front_schema = 2;
             row.front_seq = count + 1;
             row.key_window = PTM_FRONT_UNKNOWN; // Only the target can attest its own key window.
             row.begin_ns = ptm_watch_time();
+            ptm_permission_view permission = {0};
+            if (schema) {
+                row.due_ns = due = ptm_window_phase(due, row.begin_ns);
+                row.permission = ptm_access_observe(&run->access, row.begin_ns, &permission) == PTM_ACCESS_OK;
+                if (row.permission) {
+                    row.permission_generation = (long long)permission.completed;
+                    row.permit_start_ns = permission.source_start_ns;
+                    row.permit_return_ns = permission.stamp_ns;
+                    row.permit_publish_ns = permission.published_ns;
+                }
+            }
             if (run->fixture) {
 #ifdef PTM_FRONT_TEST
-                row.permission = 1;
+                if (!schema)
+                    row.permission = 1;
                 ptm_watch_desktop(&row); // Isolated source, no system or window API.
 #else
                 row.front_ns = row.begin_ns;
-                row.foreground = PTM_FRONT_TARGET;
-                row.permission = row.display = row.onsite = 1;
+                row.foreground = row.front_raw = PTM_FRONT_TARGET;
+                if (!schema)
+                    row.permission = 1;
+                row.cg_begin_ns = row.cg_end_ns = row.begin_ns;
+                row.display = row.onsite = row.surface = row.level_zero = 1;
                 row.window_id = row.owner.attempt;
                 row.width = 640;
                 row.height = 400;
 #endif
             } else {
-                row.permission = permission_current(run, row.begin_ns);
+                if (!schema)
+                    row.permission = permission_current(run, row.begin_ns);
                 ptm_watch_desktop(&row);
             }
             if (!ino)
@@ -312,17 +356,24 @@ static void *observe_windows(void *context) {
             // on timeout or publish a late reply under a reused PID.
             row.mono_ns = ptm_watch_time();
             if (ptm_watch_birth(row.owner.pid) == row.owner.birth_us) {
+                if (schema && row.permission && !ptm_access_same(&run->access, row.mono_ns, &permission))
+                    row.permission = 0;
                 if (row.mono_ns - row.begin_ns > 240 * PTM_MS)
                     row.foreground = PTM_FRONT_LATE;
                 row.focused = row.foreground == PTM_FRONT_TARGET;
                 if (!active.attempt)
                     active = row.owner;
+                if (!prior && row.surface == 1)
+                    prior = row.window_id;
                 if (ptm_window_offer(writer, &row, ++count))
                     break;
             }
-        } else
+        } else {
             atomic_store(&run->attempt, 0);
-        usleep(50000);
+            due = active.attempt && schema ? ptm_window_phase(due, ptm_watch_time()) : 0;
+        }
+        if (!schema || !due)
+            usleep(50000);
     }
     if (ptm_window_stop(writer))
         fault(run, "watch.window-write-or-drain", 0);
@@ -337,6 +388,7 @@ static void *observe_windows(void *context) {
 typedef struct {
     ptm_log_row log;
     int lane, seq;
+    unsigned generation, ordinal;
     long long raw_ns;
 } observation;
 
@@ -346,7 +398,9 @@ typedef struct {
     int lane, fd;
     pid_t child;
     int rows, footer, ws;
-    bool intro_seen;
+    bool intro_seen, eof, broken;
+    unsigned generation, ignored, accepted, sent;
+    long long opened_ns, limit_ns, from_s, until_s, acknowledged_ns;
     char *line;
     size_t used;
 } reader;
@@ -385,17 +439,23 @@ static int emit_row(reader *lane, const char *line, size_t size) {
         lane->footer = 1;
         return 0;
     }
-    lane->rows++;
+    if (lane->rows == INT_MAX)
+        return -1;
+    ++lane->rows;
     lane->ws += item.ws;
-    if (item.kind == PTM_LOG_IGNORE)
+    if (item.kind == PTM_LOG_IGNORE) {
+        ++lane->ignored;
         return 0;
+    }
+    ++lane->accepted;
     if (!run->fixture && lane->lane != 4 && (item.ws || item.kind == PTM_LOG_HEARTBEAT)) {
         long long age = wall() - item.wall_ns;
         if (age < -PTM_SECOND || age >= (item.ws ? 9 : 5) * PTM_SECOND)
             return -1;
     }
     observation receipt = {
-        .log = item, .lane = lane->lane, .seq = lane->rows, .raw_ns = ptm_watch_time()};
+        .log = item, .lane = lane->lane, .seq = lane->rows, .raw_ns = ptm_watch_time(),
+        .generation = lane->generation, .ordinal = lane->sent + 1};
     if (item.kind == PTM_LOG_MARKER && lane->lane < 4 &&
         append_record(lane->lane == 0 ? "watch/markers-a.jsonl" : "watch/markers-b.jsonl",
                       "{\"run\":\"%s\",\"fixture\":%d,\"session\":\"%s\",\"pid\":%d,"
@@ -403,7 +463,11 @@ static int emit_row(reader *lane, const char *line, size_t size) {
                       run->run, run->fixture, run->nonce, item.pid, lane->lane, item.number, lane->rows,
                       receipt.raw_ns, receipt.raw_ns))
         return -1;
-    return send(lane->endpoint, &receipt, sizeof receipt, 0) == sizeof receipt ? 0 : -1;
+    if (send(lane->endpoint, &receipt, sizeof receipt, 0) != sizeof receipt)
+        return -1;
+    ++lane->sent;
+    atomic_fetch_add(&run->sent_meta, 1);
+    return 0;
 }
 
 static int drain(reader *lane) {
@@ -415,6 +479,7 @@ static int drain(reader *lane) {
         if (lane->used && emit_row(lane, lane->line, lane->used))
             return -1;
         lane->used = 0;
+        lane->eof = true;
         return 1;
     }
     for (ssize_t i = 0; i < n; i++) {
@@ -456,6 +521,14 @@ static void *consume(void *context) {
         }
         long long now = ptm_watch_time();
         int lane = r.lane;
+        if (lane < 0 || lane > 4 || (lane & 1)) {
+            atomic_store(&run->failed, 1);
+            break;
+        }
+        if (!ptm_reader_next(&run->flows[lane / 2], r.generation, r.ordinal)) {
+            atomic_store(&run->failed, 1);
+            break;
+        }
         if (r.log.kind == PTM_LOG_MARKER) {
             const char *file = lane == 0   ? "watch/markers-a.jsonl"
                                : lane == 2 ? "watch/markers-b.jsonl"
@@ -496,62 +569,193 @@ static void *consume(void *context) {
                     fault(run, "corroborated-gpu-failure", 1);
             }
         }
+        if (!atomic_load(&run->failed)) {
+            if (!ptm_reader_ack(&run->flows[lane / 2], r.generation, r.ordinal))
+                atomic_store(&run->failed, 1);
+            else
+                atomic_fetch_add(&run->consumed_meta, 1);
+        }
     }
     return NULL;
 }
 
 static int start_reader(reader *r, watch_run *run, int endpoint, int lane) {
-    *r = (reader){.run = run, .endpoint = endpoint, .lane = lane, .fd = -1, .line = malloc(1U << 20)};
+    if (lane < 0 || lane > 4 || (lane & 1))
+        return -1;
+    unsigned generation = ptm_reader_begin(&run->flows[lane / 2]);
+    if (!generation)
+        return -1;
+    *r = (reader){.run = run, .endpoint = endpoint, .lane = lane, .fd = -1,
+                  .generation = generation, .opened_ns = ptm_watch_time(), .line = malloc(1U << 20)};
     return r->line ? 0 : -1;
 }
 
-static int close_reader(reader *r, int expected) {
-    if (r->fd >= 0)
-        close(r->fd);
-    int status = 0;
+/* A prepared record alone is not a committed receipt. A failure to write,
+ * sync or close keeps the generation failed, including on later cleanup. */
+static bool persist_reader(reader *r, int status, bool valid) {
+    watch_run *run = r->run;
+    unsigned long long ack = atomic_load(&run->flows[r->lane / 2].acknowledged);
+    int consumed = (ack >> 32) == r->generation ? (int)(unsigned)ack : -1;
+    char row[768];
+    int n = snprintf(row, sizeof row,
+                     "{\"kind\":\"reader-end\",\"schema\":1,\"worker\":%d,\"lane\":%d,"
+                     "\"run\":\"%s\",\"session\":\"%s\",\"fixture\":%d,"
+                     "\"generation\":%u,\"from_s\":%lld,\"until_s\":%lld,"
+                     "\"opened_ns\":%lld,\"end_ns\":%lld,\"limit_ns\":%lld,\"rows\":%d,\"ignored\":%u,"
+                     "\"accepted\":%u,\"sent\":%u,\"consumed\":%d,\"footer\":%d,"
+                     "\"eof\":%d,\"raw\":%d,\"valid\":%d}\n",
+                     getpid(), r->lane, run->run, run->nonce, run->fixture, r->generation,
+                     r->from_s, r->until_s, r->opened_ns,
+                     ptm_watch_time(), r->limit_ns, r->rows, r->ignored, r->accepted, r->sent, consumed,
+                     r->footer, r->eof, status, valid);
+    if (n <= 0 || n >= (int)sizeof row)
+        return false;
+    int fd = open("watch/readers.jsonl", O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_WRONLY, 0600);
+    bool durable = fd >= 0 && write(fd, row, (size_t)n) == n && !fsync(fd);
+    if (fd >= 0 && close(fd))
+        durable = false;
+    long long completed = ptm_watch_time();
+    bool accepted = valid && durable && completed <= r->limit_ns;
+    int error = timing(run, "{\"kind\":\"reader-ack\",\"schema\":1,\"worker\":%d,"
+                            "\"run\":\"%s\",\"session\":\"%s\",\"fixture\":%d,"
+                            "\"lane\":%d,\"generation\":%u,\"opened_ns\":%lld,"
+                            "\"valid\":%d,\"mono_ns\":%lld}\n",
+                       getpid(), run->run, run->nonce, run->fixture, r->lane, r->generation,
+                       r->opened_ns, accepted, completed);
+    if (!accepted || error)
+        return false;
+    /* Keep the original durability instant across polling, join and cleanup.
+     * A delayed observer must not extend the archive freshness interval. */
+    r->acknowledged_ns = completed;
+    return true;
+}
+
+/* Capture by value before handoff. A late caller can check the longer-lived
+ * flow without reading any part of a reader slot already being reused. */
+typedef struct {
+    reader *source;
+    ptm_reader_flow *flow;
+    unsigned generation;
+} reader_token;
+
+static reader_token reader_identity(reader *r) {
+    if (!r->generation)
+        return (reader_token){0};
+    return (reader_token){r, &r->run->flows[r->lane / 2], r->generation};
+}
+
+static int close_reader(reader_token token, int expected) {
+    unsigned generation = token.generation;
+    ptm_reader_flow *flow = token.flow;
+    if (!generation)
+        return expected ? -1 : 0;
+    if (!ptm_reader_claim(flow, generation))
+        return ptm_reader_committed(flow, generation) ? 0 : -1;
+    reader *r = token.source;
+    if (r->generation != generation || flow != &r->run->flows[r->lane / 2]) {
+        ptm_reader_finish(flow, generation, false);
+        return -1;
+    }
+    bool valid = r->line && r->fd >= 0 && !r->broken && !r->used;
+    if (r->fd >= 0 && close(r->fd))
+        valid = false;
+    int status = -1, signal_sent = 0;
     if (r->child > 0) {
         pid_t pid = 0;
         for (int i = 0; i < 100; i++) {
             pid = waitpid(r->child, &status, WNOHANG);
             if (pid == r->child || (pid < 0 && errno != EINTR))
                 break;
-            /* A child that has not been reaped cannot have its PID reused.
-             * Confirm kernel parenthood too. No other process is signalled. */
+            /* Only a direct, unreaped child owned by this claimant. */
             if ((i == 0 && !expected) || i == 50) {
                 struct proc_bsdinfo info;
                 if (proc_pidinfo(r->child, PROC_PIDTBSDINFO, 0, &info, sizeof info) == sizeof info &&
-                    info.pbi_ppid == (unsigned)getpid())
-                    kill(r->child, i ? SIGKILL : SIGTERM);
+                    info.pbi_ppid == (unsigned)getpid() && info.pbi_status != SZOMB) {
+                    int sig = i ? SIGKILL : SIGTERM;
+                    if (!kill(r->child, sig))
+                        signal_sent = sig;
+                    else if (errno != ESRCH)
+                        valid = false;
+                }
             }
             usleep(10000);
         }
-        if (pid != r->child || (expected && status))
-            status = -1;
+        if (pid != r->child || (status && (expected || signal_sent != SIGTERM ||
+                                          !WIFSIGNALED(status) || WTERMSIG(status) != SIGTERM)))
+            valid = false;
+    } else if (!r->run->fixture) {
+        valid = false;
     }
+    if (r->lane == 4)
+        valid = valid && expected && r->eof && r->footer && r->ws &&
+                (r->run->fixture || (r->from_s > 0 && r->until_s > r->from_s));
+    if (r->run->fixture)
+        valid = valid && r->eof;
+    while (valid && !atomic_load(&r->run->failed) && ptm_watch_time() < r->limit_ns &&
+           atomic_load(&flow->acknowledged) != ptm_reader_tag(generation, r->sent))
+        usleep(1000);
+    valid = valid && !atomic_load(&r->run->failed) && ptm_watch_time() <= r->limit_ns &&
+            ptm_reader_balanced(flow, generation, (unsigned)r->rows, r->ignored, r->accepted, r->sent);
     free(r->line);
     r->line = NULL;
     r->fd = -1;
     r->child = 0;
-    return expected && (status || !r->footer || !r->ws) ? -1 : 0;
+    bool durable = persist_reader(r, status, valid);
+    if (!ptm_reader_finish(flow, generation, durable) || !durable)
+        return -1;
+    return 0;
+}
+
+/* A single retired archive can wait for its child and receipts off the
+ * live pipe thread. The producer joins before it reuses or leaves the slot. */
+typedef struct {
+    reader_token token;
+    pthread_t thread;
+    atomic_int done;
+    int result;
+    bool active;
+} archive_job;
+
+static void *finish_archive(void *context) {
+    archive_job *job = context;
+    job->result = close_reader(job->token, 1);
+    atomic_store(&job->done, 1);
+    return NULL;
+}
+
+static int join_archive(archive_job *job) {
+    join_thread(job->thread);
+    job->active = false;
+    return job->result;
 }
 
 #ifndef PTM_FIELD_ONLY
 /* In the fixture domain use two kernel pipes and a separately opened
  * archive file. No live log reader, pulse or clock extension is called. */
-static int fixture_delivery(watch_run *run, int endpoint) {
-#ifdef PTM_FRONT_TEST
-    // The isolated data source can hold the main callback open while the
-    // normal transport path delivers its markers or an emergency control.
-    if (ptm_front_test_delivery()) {
-        for (int i = 0; i < 2; ++i) {
-            observation o = {.lane = i * 2, .raw_ns = ptm_watch_time(),
+#ifdef PTM_WATCH_TEST
+/* Both channel tests use the same framed sender. Fault scenarios have no
+ * authorization, system reader or valid delivery marker set. */
+static int send_fault_pair(watch_run *run, int fd) {
+    if (!run->fixture)
+        return -1;
+    for (int i = 0; i < 2; ++i) {
+        unsigned generation = ptm_reader_begin(&run->flows[i]);
+        observation event = {.lane = i * 2, .seq = 1, .raw_ns = ptm_watch_time(),
+                             .generation = generation, .ordinal = 1,
                              .log = {.kind = PTM_LOG_FAULT, .ws = i, .pid = i ? 123 : 0,
                                      .wall_ns = wall()}};
-            if (send(endpoint, &o, sizeof o, 0) != sizeof o)
-                return -1;
-        }
-        return 0;
+        if (!generation || send(fd, &event, sizeof event, 0) != sizeof event)
+            return -1;
+        atomic_fetch_add(&run->sent_meta, 1);
     }
+    return 0;
+}
+#endif
+
+static int fixture_delivery(watch_run *run, int endpoint) {
+#ifdef PTM_FRONT_TEST
+    if (ptm_front_test_delivery())
+        return send_fault_pair(run, endpoint);
 #endif
     reader lanes[3] = {0};
     int write_ends[2] = {-1, -1}, file = -1, rc = -1;
@@ -615,9 +819,11 @@ end:
             close(write_ends[i]);
     if (file >= 0)
         close(file);
-    for (int i = 0; i < 3; i++)
-        if (close_reader(&lanes[i], i == 2))
+    for (int i = 0; i < 3; i++) {
+        lanes[i].limit_ns = lanes[i].opened_ns + 12 * PTM_SECOND;
+        if (close_reader(reader_identity(&lanes[i]), i == 2))
             rc = -1;
+    }
     return rc;
 }
 
@@ -626,6 +832,8 @@ static int log_reader(reader *r, watch_run *run, int endpoint, int lane, time_t 
     if (run->fixture || !run->until_s || time(NULL) >= run->until_s ||
         start_reader(r, run, endpoint, lane))
         return -1;
+    r->from_s = first;
+    r->until_s = last;
     char predicate[1024], start[48], end[48];
     const char *faults = "(processIdentifier == 0 OR process == \"WindowServer\") AND "
                          "(messageType == error OR messageType == fault)";
@@ -649,6 +857,7 @@ static int log_reader(reader *r, watch_run *run, int endpoint, int lane, time_t 
         return -1;
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attr;
+    pid_t spawned = 0;
     int rc = posix_spawn_file_actions_init(&actions);
     if (!rc) {
         rc = posix_spawnattr_init(&attr);
@@ -658,7 +867,9 @@ static int log_reader(reader *r, watch_run *run, int endpoint, int lane, time_t 
                  posix_spawn_file_actions_adddup2(&actions, pair[1], 1) ||
                  posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0) ||
                  posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0) ||
-                 posix_spawn(&r->child, stream[0], &actions, &attr, lane == 4 ? show : stream, env);
+                 posix_spawn(&spawned, stream[0], &actions, &attr, lane == 4 ? show : stream, env);
+            if (!rc)
+                r->child = spawned;
             posix_spawnattr_destroy(&attr);
         }
         posix_spawn_file_actions_destroy(&actions);
@@ -671,6 +882,7 @@ static int log_reader(reader *r, watch_run *run, int endpoint, int lane, time_t 
 static int live_delivery(watch_run *run, int endpoint) {
     reader lanes[3] = {{.fd = -1}, {.fd = -1}, {.fd = -1}};
     int rc = -1;
+    archive_job job = {0};
     time_t begin = time(NULL), archive_end = 0;
     long long pulse_ns = 0, marker_ns = 0, query_ns = 0, stop_ns = 0;
     int sent = 0;
@@ -699,7 +911,20 @@ static int live_delivery(watch_run *run, int endpoint) {
                              sent);
             sent++;
         }
-        if (lanes[2].fd < 0 &&
+        if (job.active && atomic_load(&job.done)) {
+            if (join_archive(&job) ||
+                append_record("watch/events.jsonl",
+                              "{\"kind\":\"archive\",\"end_s\":%lld,\"rows\":%d,\"ws\":%d,"
+                              "\"mono_ns\":%lld}\n", (long long)archive_end, lanes[2].rows,
+                              lanes[2].ws, lanes[2].acknowledged_ns))
+                goto end;
+            atomic_store(&run->archive_ns, lanes[2].acknowledged_ns);
+            if (stop_ns && query_ns > stop_ns) {
+                rc = 0;
+                goto end;
+            }
+        }
+        if (!job.active && lanes[2].fd < 0 &&
             ((sent == PTM_MARKS && !archive_end && now - marker_ns >= 3 * PTM_SECOND) ||
              (archive_end && time(NULL) - archive_end >= 30) ||
              (stop_ns && now - stop_ns >= 2 * PTM_SECOND))) {
@@ -708,12 +933,13 @@ static int live_delivery(watch_run *run, int endpoint) {
             if (archive_end <= from || log_reader(&lanes[2], run, endpoint, 4, from, archive_end))
                 goto end;
             query_ns = now;
+            lanes[2].limit_ns = now + 12 * PTM_SECOND;
         }
-        if (lanes[2].fd >= 0 && now - query_ns > 12 * PTM_SECOND)
+        if ((job.active || lanes[2].fd >= 0) && now - query_ns > 12 * PTM_SECOND)
             goto end;
         struct pollfd p[3];
         for (int i = 0; i < 3; i++)
-            p[i] = (struct pollfd){.fd = lanes[i].fd, .events = POLLIN};
+            p[i] = (struct pollfd){.fd = i == 2 && job.active ? -1 : lanes[i].fd, .events = POLLIN};
         int count = poll(p, 3, 20);
         if (count < 0 && errno != EINTR)
             goto end;
@@ -723,23 +949,29 @@ static int live_delivery(watch_run *run, int endpoint) {
             int drained = drain(&lanes[i]);
             if (!drained)
                 continue;
-            if (i != 2 || drained < 0 || close_reader(&lanes[2], 1))
-                goto end;
-            if (append_record(
-                    "watch/events.jsonl",
-                    "{\"kind\":\"archive\",\"end_s\":%lld,\"rows\":%d,\"ws\":%d,\"mono_ns\":%lld}\n",
-                    (long long)archive_end, lanes[2].rows, lanes[2].ws, ptm_watch_time()))
-                goto end;
-            atomic_store(&run->archive_ns, ptm_watch_time());
-            if (stop_ns && query_ns > stop_ns) {
-                rc = 0;
+            if (i != 2 || drained < 0) {
+                lanes[i].broken = true;
                 goto end;
             }
+            job.token = reader_identity(&lanes[2]);
+            atomic_store(&job.done, 0);
+            if (pthread_create(&job.thread, NULL, finish_archive, &job))
+                goto end;
+            job.active = true;
         }
     }
 end:
-    for (int i = 0; i < 3; i++)
-        close_reader(&lanes[i], 0);
+    if (job.active && join_archive(&job))
+        rc = -1;
+    for (int i = 0; i < 3; ++i) {
+        reader *lane = &lanes[i];
+        if (!lane->generation)
+            continue;
+        if (i != 2)
+            lane->limit_ns = stop_ns ? stop_ns + 12 * PTM_SECOND : ptm_watch_time();
+        if (close_reader(reader_identity(lane), 0))
+            rc = -1;
+    }
     return rc;
 }
 
@@ -764,7 +996,8 @@ static void *observations(void *context) {
     }
     close(pair[0]);
     close(pair[1]);
-    if (rc || atomic_load(&run->delivered) != 40) {
+    if (rc || atomic_load(&run->delivered) != 40 ||
+        atomic_load(&run->sent_meta) != atomic_load(&run->consumed_meta)) {
         fault(run, "watch.delivery-or-tail", 0);
         atomic_store(&run->failed, 1);
     } else if (run->fixture)
@@ -986,9 +1219,16 @@ int ptm_watch_worker(const char *root) {
                 state.qualified = true;
             }
 #endif
+            long long missed = 0;
             next = state.health.held ? ptm_watch_time() + PTM_SECOND
-                                     : state.health.last_ns + PTM_HEALTH_PERIOD_NS;
-            atomic_store(&run.next_core,state.health.held?0:next);
+                                     : ptm_next_sample(next, ptm_watch_time(), &missed);
+            if (!next || (missed && timing(&run, "{\"kind\":\"schedule-gap\",\"channel\":\"core\","
+                                              "\"generation\":%llu,\"missed\":%lld,\"next_ns\":%lld}\n",
+                                           generation, missed, next))) {
+                rc = 74;
+                break;
+            }
+            atomic_store(&run.next_core, state.health.held ? 0 : next);
         }
         usleep(10000);
     }
@@ -1173,18 +1413,14 @@ int ptm_watch_channel_test(const char *root) {
     pthread_t worker;
     if (pthread_create(&worker, NULL, consume, &c))
         return 8;
-    for (int i = 0; i < 2; i++) {
-        observation o = {
-            .lane = i * 2,
-            .raw_ns = ptm_watch_time(),
-            .log = {.kind = PTM_LOG_FAULT, .ws = i, .pid = i ? 123 : 0, .wall_ns = wall()}};
-        if (send(pair[1], &o, sizeof o, 0) != sizeof o)
-            return 9;
-    }
+    int status = send_fault_pair(&run, pair[1]);
     atomic_store(&c.done, 1);
     pthread_join(worker, NULL);
     close(pair[0]);
     close(pair[1]);
+    if (status || atomic_load(&run.failed) || atomic_load(&run.sent_meta) != 2 ||
+        atomic_load(&run.consumed_meta) != 2)
+        return 9;
     if (!atomic_load(&run.emergency) || access("watch/first-error.json", F_OK))
         return 1;
     atomic_store(&run.attempt, 900);

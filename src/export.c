@@ -251,7 +251,7 @@ static void assembly_evidence(int state, const ptm_assembly *a) {
     if (private_data)
         entry("assembly/identity.json", a->identities, strlen(a->identities));
 }
-static void watch_evidence(void) {
+static void watch_evidence(int m31) {
     size_t count = 0;
     char *first = ptm_read("watch/first-error.json", 65536, &count);
     if (first) {
@@ -260,6 +260,15 @@ static void watch_evidence(void) {
     }
     const char *names[] = {"watch/events.jsonl", "watch/markers-a.jsonl", "watch/markers-b.jsonl",
                            "watch/archive.jsonl", NULL};
+    if (m31 && ptm_int("select exists(select 1 from run_facts where key='observation_schema' and value='1')")) {
+        size_t n = 0;
+        char *records = ptm_read("watch/readers.jsonl", 16777216, &n);
+        if (records) {
+            entry("watch/readers.jsonl", records, n);
+            free(records);
+        } else
+            gap(0, -1, 0, -1, "reader-evidence-unavailable");
+    }
     for (int i = 0; names[i]; i++) {
         size_t n = 0;
         char *data = ptm_read(names[i], 16777216, &n);
@@ -627,7 +636,7 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
                 gap(0, -1, 0, -1, "score-unavailable");
             free(json);
             if (SAME(scope, "all") && !access("finish", F_OK))
-                watch_evidence();
+                watch_evidence(m31);
         }
         int count = ptm_int("select count(*) from selected where kind='gap'");
         if (count) {
@@ -679,6 +688,9 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
         if (m31 && ptm_int("select exists(select 1 from run_facts "
                            "where key='front_schema' and value='2')"))
             manifest = ptm_text("select json_set(%Q,'$.front_schema',2)", manifest);
+        if (m31 && ptm_int("select exists(select 1 from run_facts "
+                           "where key='observation_schema' and value='1')"))
+            manifest = ptm_text("select json_set(%Q,'$.observation_schema',1)", manifest);
         entry("manifest.json", manifest, strlen(manifest));
         seal();
     } else {

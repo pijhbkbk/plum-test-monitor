@@ -16,7 +16,7 @@ typedef struct {
 
 typedef struct {
     char run[37];
-    int attempt, fixture, pid, front_schema;
+    int attempt, fixture, pid, front_schema, observation_schema;
     long long birth_us, launch_ns, end_ns;
 } ptm_instance;
 
@@ -33,6 +33,9 @@ typedef struct {
     // -1 unavailable; 0 verified absent; 1 eligible instance; 2 still exists.
     long long cg_begin_ns, cg_end_ns, arrived_ns, permission_generation;
     int prior_id, surface, level_zero;
+    // Only recorded with an explicit observation_schema in the ledger.
+    int observation_schema, front_raw;
+    long long due_ns, permit_start_ns, permit_return_ns, permit_publish_ns;
 } ptm_observation;
 
 typedef struct {
@@ -63,6 +66,7 @@ int ptm_write_window(const char *root, const ptm_observation *row);
 int ptm_record_marker(ptm_delivery *delivery, int lane, int number);
 int ptm_received(const ptm_delivery *delivery);
 int ptm_ready_update(ptm_readiness *state, const ptm_gate *core, bool protected, bool qualified);
+int ptm_observation_schema(sqlite3 *reader);
 int ptm_instance_lookup(sqlite3 *reader, int id, ptm_instance *instance);
 int ptm_verify_windows(const char *root, const ptm_instance *instance, long long draw_ns,
                        const char *clock_path, char *why, size_t cap);
