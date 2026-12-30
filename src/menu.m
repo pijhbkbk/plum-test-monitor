@@ -4,6 +4,7 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #include <libproc.h>
+#include "ptm_handoff.h"
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -676,13 +677,14 @@ static NSDatePicker *timestamp_picker(NSView *host, CGFloat x, CGFloat y, NSInte
 
 - (void)toggle:(id)sender {
     if (panel.isVisible) { [self hide]; return; }
+    if (launching) return;
     NSRect anchor = [item.button.window convertRectToScreen:[item.button convertRect:item.button.bounds toView:nil]];
     NSScreen *screen = item.button.window.screen ?: NSScreen.mainScreen;
     NSRect visible = screen.visibleFrame;
     CGFloat x = MAX(NSMinX(visible)+4, MIN(NSMaxX(visible)-WIDTH-4, NSMidX(anchor)-WIDTH/2));
     [panel setFrameTopLeftPoint:NSMakePoint(x, NSMaxY(visible)-4)];
     [panel orderFront:nil];
-    if (!panel_mode && !testing && !reconnecting) [panel makeKeyWindow];
+    if (ptm_panel_may_key(launching,panel_mode,testing,reconnecting)) [panel makeKeyWindow];
     [self mark:YES];
     [self refresh:nil];
     [ticker invalidate];
@@ -772,7 +774,11 @@ static NSDatePicker *timestamp_picker(NSView *host, CGFloat x, CGFloat y, NSInte
         self->plan_title.stringValue = file.lastPathComponent;
         show_text(self->preview, [self describe:plan frozen:NO]);
         BOOL live=[plan[@"adapter"] isEqual:@"godot_metal_ac_v1"];
+#ifdef PTM_FIELD_ONLY
+        self->start.enabled = NO;
+#else
         self->start.enabled = !live;
+#endif
         if(live)show_text(self->preview,[NSString stringWithFormat:@"%@\n\n%@",text,[self describe:plan frozen:NO]]);
         [self refresh:nil];
         [self notify:text error:NO];
@@ -822,6 +828,7 @@ static NSDatePicker *timestamp_picker(NSView *host, CGFloat x, CGFloat y, NSInte
     NSMutableArray *args = [@[@"start", copy, directory] mutableCopy];
     if (previous_run) [args addObject:previous_run];
     launching = YES;
+    if (panel.isVisible && !isolated) [self hide];
     start.enabled = load.enabled = example.enabled = NO;
     [self notify:@"正在启动独立后台…" error:NO];
     call_ptm(args.copy, ^(BOOL ok, NSString *text) {
@@ -1196,6 +1203,10 @@ static NSDatePicker *timestamp_picker(NSView *host, CGFloat x, CGFloat y, NSInte
     panel_mode = [mode isEqual:@"--panel"];
     NSString *directory = nil;
     isolated = testing || reconnecting || panel_mode;
+#ifdef PTM_FIELD_ONLY
+    example.hidden = YES;
+    start.title = @"仅预览";
+#endif
     if (isolated) {
         load.enabled = services.enabled = NO;
         example.enabled = testing;
@@ -1290,6 +1301,12 @@ static NSDatePicker *timestamp_picker(NSView *host, CGFloat x, CGFloat y, NSInte
 int main(void) {
     @autoreleasepool {
         umask(077);
+#ifdef PTM_FIELD_ONLY
+        for (NSString *arg in NSProcessInfo.processInfo.arguments) {
+            if ([arg isEqual:@"--self-test"] || [arg isEqual:@"--reconnect-test"] ||
+                [arg isEqual:@"--panel"]) return 64;
+        }
+#endif
         NSApplication *app = NSApplication.sharedApplication;
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
         PTMMenu *menu = [PTMMenu new];

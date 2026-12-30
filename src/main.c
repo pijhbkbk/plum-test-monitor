@@ -1,4 +1,5 @@
 #include "assembly.h"
+#include "pack_scope.h"
 #include "pairs.h"
 #include "ptm.h"
 #include "vault.h"
@@ -25,6 +26,8 @@ static void open_run(const char *dir, int exporting) {
         ptm_die("旧版账本仅支持只读导出，请用原版本管理");
     simulated = ptm_int("select body->>'adapter' in ('fixture','replay','metal_fixture') from plan");
     metal_plan = ptm_int("select body->>'adapter' in ('godot_metal_ac_v1','metal_fixture') from plan");
+    if (!exporting && !ptm_pack_execution_matches(metal_plan, simulated))
+        ptm_die("当前构建不允许接管此类计划");
     if (metal_plan && !exporting &&
         !ptm_int("select protocol=3 and body->>'$.profile.revision'='r10-ptm-2' and "
                  "body->>'$.profile.release_pack'='bundle_resources_v1' and build=%Q "
@@ -64,6 +67,7 @@ static void create_run(const char *dir, const char *data, const char *parent) {
     if (metal_plan)
         ptm_assembly_schema();
     ptm_event(0, "freeze", digest);
+#ifndef PTM_FIELD_ONLY
     if (simulated) {
         const char *names[] = {"PTM_FAULT", "PTM_ROLE_FAULT", "PTM_VERIFY_WINDOW", "PTM_METAL_FAULT",
 #ifdef PTM_ASSEMBLY_TEST
@@ -81,6 +85,7 @@ static void create_run(const char *dir, const char *data, const char *parent) {
             }
         }
     }
+#endif
     const char *primary = getenv("PTM_PRIMARY");
     if (primary) {
         const char *backup = getenv("PTM_EMERGENCY"), *identity = getenv("PTM_VOLUME_ID");
@@ -361,6 +366,8 @@ int main(int argc, char **argv) {
         printf("已校验 %lld 项 · %s\n", ptm_int("select count(*) from steps"),
                simulated ? "隔离夹具" : "本机原生程序");
         int live = SAME(action, "start-live");
+        if (!SAME(action, "preview") && !ptm_pack_execution_matches(metal_plan, simulated))
+            ptm_die("计划与当前构建用途不符，未创建场次");
 #ifdef PTM_ASSEMBLY_TEST
         if (live || !simulated)
             ptm_die("隔离测试程序不得接管现场");
@@ -430,11 +437,13 @@ int main(int argc, char **argv) {
         detached(self, home);
         return 0;
     }
+#ifndef PTM_FIELD_ONLY
     if (simulated && (SAME(action, "executor") || SAME(action, "host"))) {
         char target[32];
         if (ptm_test_hook("PTM_ROLE_FAULT", 1, target, sizeof target) && SAME(action, target))
             return 89;
     }
+#endif
     if (SAME(action, "service"))
         supervise();
     else if (SAME(action, "executor"))

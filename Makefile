@@ -4,7 +4,9 @@ MODE ?= Release
 B := $(OUT)/$(MODE)
 APP := $(B)/Plum Test Monitor.app
 BIN := $(APP)/Contents/MacOS
+ifneq ($(origin BUILD),command line)
 BUILD := $(shell git rev-parse HEAD)
+endif
 CC := /usr/bin/clang
 FLAGS = -arch arm64 -mmacosx-version-min=26.0 -D_DARWIN_C_SOURCE -std=c11 -Wall -Wextra -Werror -Isrc -DPTM_BUILD='"$(BUILD)"' $(EXTRA)
 ifeq ($(MODE),Debug)
@@ -14,7 +16,7 @@ FLAGS += -O2
 endif
 export TMPDIR := $(OUT)/tmp
 export CLANG_MODULE_CACHE_PATH := $(OUT)/modules
-XML := -I$(shell xcrun --sdk macosx --show-sdk-path)/usr/include/libxml2
+XML = -I$(shell xcrun --sdk macosx --show-sdk-path)/usr/include/libxml2
 METAL_LIBS := -lxml2 -framework CoreFoundation -framework Security -framework CoreGraphics -framework ImageIO
 WATCH := src/watch_worker.c src/watch_bridge.m src/watch.c src/window_io.c src/adapter.c -framework AppKit -framework CoreGraphics -framework CoreFoundation -framework IOKit -lsqlite3
 CORE := src/bundle.c src/assembly.c src/metal.c src/score.c src/pairs.c src/watch.c src/window_io.c src/vault.c src/common.c src/plan.c src/main.c src/host.c src/executor.c src/streams.c src/adapter.c
@@ -26,7 +28,10 @@ release:
 debug:
 	@$(MAKE) MODE=Debug package
 helpers:
-	@mkdir -p "$(BIN)" "$(TMPDIR)" "$(APP)/Contents/Resources/plans"
+	@test "$(MODE)" = Debug || test "$(MODE)" = Release
+	@mkdir -p "$(OUT)" "$(TMPDIR)"
+	@mkdir -m 700 "$(B)"
+	@mkdir -p "$(BIN)" "$(APP)/Contents/Resources/plans"
 	$(CC) $(FLAGS) $(XML) tests/fixture.c tests/metal_fixture.c tests/score_fixture.c src/score.c tests/metrics_load.c src/common.c src/adapter.c $(METAL_LIBS) -lz -lsqlite3 -o "$(BIN)/ptm-fixture"
 	$(CC) $(FLAGS) -dynamiclib -install_name @rpath/libplum_clock.dylib tests/clock_fixture.c -o "$(B)/libplum_clock.dylib"
 	python3 -IB tests/fixture_apps.py "$(B)"
@@ -38,13 +43,13 @@ package: helpers
 	cp plans/*.json "$(APP)/Contents/Resources/plans/"
 	cp Info.plist "$(APP)/Contents/Info.plist"
 	@for f in "$(BIN)"/*.dSYM; do if test -d "$$f"; then mkdir -p "$(B)/symbols"; mv "$$f" "$(B)/symbols/"; fi; done
-	@for f in "$(BIN)"/*; do codesign -f -s - --timestamp=none "$$f" || exit 1; done
+	@set -e; for name in ptm ptm-watch ptm-sampler ptm-fixture PlumTestMonitor; do /usr/bin/codesign --force --sign - --timestamp=none "$(BIN)/$$name"; done
 	codesign -f -s - --timestamp=none "$(APP)"
 verify:
 	@set -e; plutil -lint "$(APP)/Contents/Info.plist"; for f in "$(BIN)"/*; do file "$$f"; lipo -archs "$$f"; test "$$(lipo -archs "$$f")" = arm64; otool -L "$$f"; codesign --verify --strict --verbose=2 "$$f"; shasum -a 256 "$$f"; done
 	codesign --verify --deep --strict --verbose=2 "$(APP)"
 RESULT ?= $(OUT)/checks-$(MODE)
-test:
+test: test-monitor-boundaries
 	@mkdir -p "$(TMPDIR)" "$(RESULT)" "$(B)"
 	$(CC) $(FLAGS) src/common.c tests/core_test.c -lsqlite3 -o "$(B)/core-test"
 	"$(B)/core-test" > "$(RESULT)/core.log"
@@ -83,7 +88,7 @@ else
 endif
 
 .PHONY: regression test-load diagnostics
-regression:
+regression: test-boundary
 	@$(MAKE) MODE=Debug package verify test
 	@$(MAKE) MODE=Release package verify test test-integration test-replay test-m3 test-m31 test-load
 	python3 -IB tools/verify_run.py "$(OUT)/checks-Release" $(if $(filter 1,$(PTM_OFFLINE_ONLY)),--headless) > "$(OUT)/recomputed.json"
@@ -106,7 +111,9 @@ test-m3: test-pairs
 # Standalone, fixture-only runner. Never copy it into the product.
 LAB := $(RESULT)/lab/Contents
 lab-m31:
-	@mkdir -p "$(LAB)/MacOS" "$(TMPDIR)"
+	@mkdir -p "$(RESULT)" "$(TMPDIR)"
+	@mkdir -m 700 "$(RESULT)/lab"
+	@mkdir -p "$(LAB)/MacOS"
 	cp -R "$(APP)/Contents/Helpers" "$(LAB)/"
 	cp "$(BIN)/ptm-fixture" "$(BIN)/ptm-watch" "$(BIN)/ptm-sampler" "$(LAB)/MacOS/"
 	$(CC) $(FLAGS) $(XML) -DPTM_ASSEMBLY_TEST -DPTM_FIXTURE_PINS -I"$(B)" $(CORE) $(EXPORT) $(METAL_LIBS) -lsqlite3 -lz -o "$(LAB)/MacOS/ptm"
@@ -114,3 +121,37 @@ lab-m31:
 	$(CC) $(FLAGS) -I"$(B)" -DPTM_FIXTURE_PINS tests/bundle_test.c src/bundle.c src/common.c $(METAL_LIBS) -lsqlite3 -o "$(RESULT)/bundle-test"
 test-m31: lab-m31
 	python3 -IB tests/m31.py "$(APP)" "$(RESULT)/lab" "$(RESULT)/m31"
+
+# Offline tests and the field application never share a package directory.
+# No plans, fixture binaries, synthetic pins, signing inputs or test hooks are
+# copied into the field candidate. No engine template is touched by this target.
+.PHONY: field field-package test-boundary
+field:
+	@$(MAKE) MODE=Field EXTRA= field-package
+	@$(MAKE) MODE=Field EXTRA= verify
+field-package:
+	@test "$(MODE)" = Field && test -z "$(EXTRA)" && test -n "$(BUILD)"
+	@mkdir -p "$(OUT)" "$(TMPDIR)"
+	@mkdir -m 700 "$(B)"
+	@mkdir -p "$(BIN)" "$(APP)/Contents/Resources"
+	$(CC) $(FLAGS) -DPTM_FIELD_ONLY -include src/pack_scope.h $(XML) $(CORE) $(EXPORT) $(METAL_LIBS) -lsqlite3 -lz -o "$(BIN)/ptm"
+	$(CC) $(FLAGS) -DPTM_FIELD_ONLY -include src/pack_scope.h -fobjc-arc $(METRICS) -o "$(BIN)/ptm-sampler"
+	$(CC) $(FLAGS) -DPTM_FIELD_ONLY -include src/pack_scope.h -fobjc-arc $(WATCH) -o "$(BIN)/ptm-watch"
+	$(CC) $(FLAGS) -DPTM_FIELD_ONLY -include src/pack_scope.h -fobjc-arc src/menu.m -framework AppKit -framework QuartzCore -o "$(BIN)/PlumTestMonitor"
+	cp Info.plist "$(APP)/Contents/Info.plist"
+	@set -e; for name in ptm ptm-watch ptm-sampler PlumTestMonitor; do /usr/bin/codesign --force --sign - --timestamp=none "$(BIN)/$$name"; done
+	/usr/bin/codesign --force --sign - --timestamp=none "$(APP)"
+	@python3 -IB tests/field_contents.py "$(APP)"
+
+test-boundary:
+	@mkdir -p "$(TMPDIR)" "$(OUT)/boundary"
+	python3 -IB tests/pack_boundary.py "$(OUT)/boundary"
+
+# Native, local test drivers. Neither target is packaged.
+.PHONY: test-monitor-boundaries
+test-monitor-boundaries:
+	@mkdir -p "$(TMPDIR)" "$(RESULT)" "$(B)"
+	$(CC) $(FLAGS) tests/monitor_boundary.c src/adapter.c -lsqlite3 -o "$(B)/monitor-boundary"
+	"$(B)/monitor-boundary" > "$(RESULT)/monitor-boundary.log"
+	$(CC) $(FLAGS) tests/monitor_queues.c src/watch.c src/adapter.c -lsqlite3 -o "$(B)/monitor-queues"
+	"$(B)/monitor-queues" > "$(RESULT)/monitor-queues.log"

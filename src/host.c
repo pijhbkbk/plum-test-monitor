@@ -83,10 +83,12 @@ static void start_attempt(int id) {
     env[6] = sqlite3_mprintf("PTM_INPUT=%s",
                              ptm_text("select spec->>'input' from steps where id=%Q", point));
     int k = 7;
+#ifndef PTM_FIELD_ONLY
     if (ptm_int("select body->>'adapter'='replay' from plan"))
         env[k++] = sqlite3_mprintf("PTM_REPLAY=%s/plan.json", home);
     if (simulated && getenv("PTM_LOAD_FILE"))
         env[k++] = sqlite3_mprintf("PTM_LOAD_FILE=%s", getenv("PTM_LOAD_FILE"));
+#endif
     if (metal_plan) {
         const char *keys[] = {"HOME",           "CFFIXED_USER_HOME", "TMPDIR",
                               "XDG_CACHE_HOME", "XDG_CONFIG_HOME",   "XDG_DATA_HOME",
@@ -95,16 +97,20 @@ static void start_attempt(int id) {
         for (int i = 0; i < 8; i++)
             env[k++] = sqlite3_mprintf("%s=%s/%s", keys[i], dir, folders[i]);
         env[k++] = sqlite3_mprintf("PTM_ROOT=%s", home);
+#ifndef PTM_FIELD_ONLY
         if (simulated) {
             env[k++] = sqlite3_mprintf("PTM_METAL_FIXTURE=1");
             char fault[96];
             if (ptm_test_hook("PTM_METAL_FAULT", id, fault, sizeof fault))
                 env[k++] = sqlite3_mprintf("PTM_METAL_FAULT=%s", fault);
         }
+#endif
     }
+#ifndef PTM_FIELD_ONLY
     char fault[96];
     if (ptm_test_hook("PTM_FAULT", id, fault, sizeof fault))
         env[k++] = sqlite3_mprintf("PTM_INJECT=%s", fault);
+#endif
     for (int i = 0; i < k; i++)
         CHECK(env[i]);
     posix_spawn_file_actions_t act;
@@ -217,11 +223,13 @@ static void start_attempt(int id) {
         ptm_event(id, "signal.9", cause);
     ptm_sql("commit");
     int complete = ptm_drain(id, pid, birth, streams, timeout, stall, &raw, &cause);
+#ifndef PTM_FIELD_ONLY
     char gap_fault[96];
     if (ptm_test_hook("PTM_FAULT", id, gap_fault, sizeof gap_fault) && SAME(gap_fault, "gap")) {
         complete = 0;
         ptm_event(id, "gap", "fixture lost tail");
     }
+#endif
     ptm_sql("begin immediate;update attempts set "
             "phase='returned',raw=%d,cause=%Q,end_ns=%lld,stream_ok=%d,exit_signal=nullif(%d,0),exit_"
             "code=nullif(%d,-1),signal_origin=nullif(%Q,'') where id=%d",

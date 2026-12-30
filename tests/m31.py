@@ -5,7 +5,6 @@ import copy
 import json
 import os
 from pathlib import Path
-import plistlib
 import shutil
 import subprocess
 import sys
@@ -14,6 +13,7 @@ import zipfile
 
 source = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(source/"tests"), str(source/"tools")]
+from fixture_case import CASES, FixtureCase
 from m3 import Lab, read, sql, wait
 from pair_audit import require, unpack
 from replay import unpack as extract
@@ -27,13 +27,6 @@ def sha(path):
 
 def filemap(path):
     return {str(p.relative_to(path)):sha(p) for p in path.rglob("*") if p.is_file()}
-
-
-def sign(app, extra=()):
-    subprocess.run(['/usr/bin/codesign','--force','--sign','-','--timestamp=none',*extra,app],
-                   capture_output=True,check=True,timeout=15)
-    subprocess.run(['/usr/bin/codesign','--verify','--deep','--strict',app],
-                   capture_output=True,check=True,timeout=15)
 
 
 class Regression(Lab):
@@ -271,24 +264,19 @@ class Regression(Lab):
         self.record("B02",attempts=35,accepted=6,rejected=5,published=1)
         self.decoy(sealed,pck)
         # Isolated counterexamples. Never mutate a source or completed fixture run.
-        broken=["A","C","AC","symlink","hardlink","overlay","project","alternate","trailer",
-                "half","signature","code","rights","clock","plist","source","source-link"]
+        broken=list(CASES)
+        require(len(set(broken)) == len(broken) == 17, "all original cases")
         for key in broken:
-            target=self.private/("mutation-"+key)
-            shutil.copytree(sealed,target)
+            case = FixtureCase(self.private, key)
+            target = case.root
             check(target)
             one=target/"A/PlumRTS.app"
             folder=one/"Contents"
             exe=folder/"MacOS/PlumRTS"
-            lib=folder/"Frameworks/libplum_clock.dylib"
             pack=folder/"Resources/PlumRTS.pck"
             args=self.bin
-            if key in ["A","C","AC"]:
-                for role in key:
-                    appdir=target/role/"PlumRTS.app"
-                    entry="Contents/Resources/PlumRTS.pck"
-                    (appdir/entry).write_bytes((self.sources/("PTM-"+role+".app")/entry).read_bytes())
-                    sign(appdir)
+            if key in ("A", "C", "AC", "code", "rights", "clock", "plist"):
+                case.signed_variation()
             elif key in ("symlink","hardlink"):
                 pack.unlink()
                 replica=target/"decoy"
@@ -309,24 +297,6 @@ class Regression(Lab):
             elif key=="signature":
                 f=folder/"_CodeSignature/CodeResources"
                 f.write_bytes(f.read_bytes()+b"x")
-            elif key=="code":
-                # Replace only a disposable application with a different, validly signed native image.
-                code=target/"tiny.c"
-                code.write_text("int main(void){return 42;}\n")
-                subprocess.run(["/usr/bin/clang","-arch","arm64",code,"-o",exe],check=True)
-                sign(one)
-            elif key=="rights":
-                rights=target/"test.plist"
-                rights.write_bytes(plistlib.dumps({"org.plumlab.synthetic":True}))
-                sign(one,["--entitlements",rights])
-            elif key=="clock":
-                sign(lib,["--identifier","org.plumlab.synthetic-clock"])
-                sign(one)
-            elif key=="plist":
-                doc=plistlib.loads((folder/"Info.plist").read_bytes())
-                doc["CFBundleName"]="not the registered source"
-                (folder/"Info.plist").write_bytes(plistlib.dumps(doc))
-                sign(one)
             else:
                 args=target/"isolated/Contents/MacOS"
                 args.mkdir(parents=True)

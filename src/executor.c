@@ -46,6 +46,7 @@ static void snapshot(void) {
 // The crash hooks have no effect in the native program domain. Each
 // checkpoint is consumed once, outside SQLite, so restart actually recovers.
 static void interrupt_once(const char *window) {
+#ifndef PTM_FIELD_ONLY
     const char *test_window = getenv("PTM_TEST_WINDOW");
     if (simulated && test_window && SAME(window, test_window)) {
         int fd = open("interrupted", O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600);
@@ -55,6 +56,9 @@ static void interrupt_once(const char *window) {
             _exit(79);
         }
     }
+#else
+    (void)window;
+#endif
 }
 static void commands(void) {
     while (ptm_int("select count(*) from commands where ack is null")) {

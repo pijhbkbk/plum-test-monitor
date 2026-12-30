@@ -28,12 +28,16 @@
 #include <unistd.h>
 #include <uuid/uuid.h>
 
+#include "watch_journal.h"
+#include "watch_permission.h"
 typedef struct {
     char root[PATH_MAX], output[PATH_MAX], run[37], nonce[37];
     int fixture, ws;
     long long ws_birth, until_s;
-    atomic_int stopping, failed, emergency, delivered, permission, attempt;
-    atomic_llong primary_ns, ws_ns, archive_ns, permission_ns;
+    atomic_int stopping, failed, emergency, delivered, attempt;
+    atomic_llong primary_ns, ws_ns, archive_ns, next_core;
+    ptm_permission_slot access;
+    ptm_journal *journal;
     ptm_delivery markers;
 #ifdef PTM_WATCH_TEST
     unsigned preflight_delay_us;
@@ -86,6 +90,12 @@ static int append_record(const char *name, const char *format, ...) {
     return close(fd) || !ok ? -1 : 0;
 }
 
+#define PTM_META_COUNTERS(r) 0ULL,0ULL
+// Test-level direct calls may run without a journal. Live service threads
+// are started only after the controller has opened the bounded timing writer.
+#define timing(r,...) ((r)->journal ? ptm_journal_add((r)->journal,__VA_ARGS__) : \
+                     append_record("watch/events.jsonl",__VA_ARGS__))
+
 /* Publish the first fault before changing the intervention snapshot. The
  * supervisor never waits on log readers, archive queries, UI or the helper. */
 static void fault(watch_run *run, const char *reason, int emergency) {
@@ -97,12 +107,17 @@ static void fault(watch_run *run, const char *reason, int emergency) {
         snprintf(line, sizeof line,
                  "{\"run\":\"%s\",\"fixture\":%d,\"attempt\":%d,\"mono_ns\":%lld,\"reason\":\"%s\"}\n",
                  run->run, run->fixture, id, ptm_watch_time(), reason);
+    long long persist_begin=ptm_watch_time();
     int fd = open("watch/first-error.json", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd >= 0) {
         if (n <= 0 || n >= (int)sizeof line || write(fd, line, (size_t)n) != n || fsync(fd))
             atomic_store(&run->failed, 1);
         close(fd);
     }
+    if (timing(run,"{\"kind\":\"fault-lock\",\"worker\":%d,\"attempt\":%d,\"reason\":\"%s\","
+             "\"first\":%d,\"error\":%d,\"begin_ns\":%lld,\"done_ns\":%lld}\n",
+             getpid(),id,reason,fd>=0,fd<0?errno:0,persist_begin,ptm_watch_time()))
+        atomic_store(&run->failed,1);
     if (append_record("watch/events.jsonl", "%s", line))
         atomic_store(&run->failed, 1);
 #ifdef PTM_WATCH_TEST
@@ -163,6 +178,13 @@ static int authorized(watch_run *run, sqlite3 *reader) {
         }
     }
     sqlite3_finalize(q);
+#ifdef PTM_FIELD_ONLY
+    if (run->fixture)
+        return 0;
+#else
+    if (!run->fixture)
+        return 0;
+#endif
     if (!valid || run->fixture)
         return valid;
 #ifdef PTM_WATCH_TEST
@@ -308,198 +330,7 @@ static void *observe_windows(void *context) {
     return NULL;
 }
 
-/* Three resident services use datagram socket pairs. Each input, reply and
- * correlation value is copied, no borrowed storage crosses thread boundaries. */
-enum { CORE, TABLE, PERMISSION, SERVICES };
-typedef struct {
-    unsigned long long request, generation;
-    long long sent_ns;
-    ptm_conditions conditions;
-    int count;
-} exchange;
-typedef struct {
-    int role, sockets[2];
-    ptm_service_trace trace;
-    watch_run *run;
-    pthread_t thread;
-    bool started;
-} service;
-
-static int channels(int pair[2]) {
-    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair))
-        return -1;
-    for (int i = 0; i < 2; i++) {
-        if (fcntl(pair[i], F_SETFD, FD_CLOEXEC) || fcntl(pair[i], F_SETFL, O_NONBLOCK)) {
-            close(pair[0]);
-            close(pair[1]);
-            return -1;
-        }
-    }
-    return 0;
-}
-
-/* Preflight runs independently. An expired query cannot retain or renew
- * permission. A health commit never waits for the preflight API. */
-static int permission_current(const watch_run *run, long long now) {
-    long long stamp = atomic_load(&run->permission_ns);
-    return stamp > 0 && now >= stamp && now - stamp <= PTM_HEALTH_LIMIT_NS &&
-           atomic_load(&run->permission) == 1;
-}
-
-static void preflight(watch_run *run) {
-    unsigned long long gen = 0;
-    long long due = 0;
-    while (!atomic_load(&run->stopping)) {
-        long long start = ptm_watch_time();
-        if (start < due) {
-            usleep(20000);
-            continue;
-        }
-        ++gen;
-        ptm_gate gate = ptm_gate_new(PTM_REQUEST, gen, gen, start, 0, 0, 0);
-#ifdef PTM_WATCH_TEST
-        if (run->fixture && run->preflight_delay_us) {
-            atomic_store(&run->test_request_start, start);
-            usleep(run->preflight_delay_us);
-        }
-#endif
-        int granted = run->fixture ? 1 : ptm_screen_permission();
-        long long end = ptm_watch_time();
-        ptm_reply reply = {.request = gen,
-                           .generation = gen,
-                           .queued_ns = start,
-                           .created_ns = start,
-                           .first_ns = end,
-                           .last_ns = end,
-                           .decoded_ns = end,
-                           .identity_ns = end,
-                           .committed_ns = end,
-                           .valid = true,
-                           .complete = true};
-        int accepted = ptm_gate_update(&gate, end, &reply, PTM_WAIT) == PTM_ACCEPT;
-        atomic_store(&run->permission, accepted && granted);
-        atomic_store(&run->permission_ns, end);
-        if (append_record("watch/events.jsonl",
-                          "{\"kind\":\"permission\",\"fixture\":%d,\"start_ns\":%lld,\"end_ns\":%lld,"
-                          "\"fresh\":%d,\"access\":%d}\n",
-                          run->fixture, start, end, accepted, granted))
-            atomic_store(&run->failed, 1);
-        due = end + PTM_HEALTH_PERIOD_NS;
-    }
-}
-
-static void *observe(void *context) {
-    service *s = context;
-    struct pollfd p = {.fd = s->sockets[1], .events = POLLIN};
-    while (!atomic_load(&s->run->stopping)) {
-        if (poll(&p, 1, 50) <= 0)
-            continue;
-        exchange row = {0};
-        if (recv(p.fd, &row, sizeof row, 0) != sizeof row)
-            continue;
-        if (row.request != 1) {
-            ptm_trace_begin(&s->trace, row.generation, row.request, row.sent_ns, ptm_watch_time());
-            if (s->role == TABLE) {
-                pid_t pids[8192];
-                int bytes = proc_listpids(PROC_ALL_PIDS, 0, pids, sizeof pids);
-                row.count = bytes > 0 && bytes < (int)sizeof pids ? bytes / (int)sizeof(pid_t) : -1;
-            } else if (s->run->fixture) {
-                row.conditions = (ptm_conditions){.screen = 1,
-                                                  .ac = 1,
-                                                  .lid = 1,
-                                                  .unlocked = 1,
-                                                  .pressure = 1,
-                                                  .idle_ms = 120000,
-                                                  .ws = s->run->ws,
-                                                  .ws_birth = s->run->ws_birth};
-            } else {
-                ptm_watch_environment(&row.conditions);
-            }
-            ptm_trace_end(&s->trace, ptm_watch_time());
-        }
-        if (send(p.fd, &row, sizeof row, 0) != sizeof row)
-            atomic_store(&s->run->failed, 1);
-        if (s->role == PERMISSION) {
-            preflight(s->run);
-            break;
-        }
-    }
-    return NULL;
-}
-
-static ptm_gate submit(service *s, exchange *row, long long sample, long long health) {
-    row->sent_ns = ptm_watch_time();
-    ptm_channel channel = row->request == 1  ? PTM_HANDSHAKE
-                          : s->role == TABLE ? PTM_TABLE
-                                             : PTM_REQUEST;
-    ptm_gate gate =
-        ptm_gate_new(channel, row->request, row->generation, row->sent_ns, 0, sample, health);
-    if (send(s->sockets[0], row, sizeof *row, 0) != sizeof *row)
-        ptm_gate_update(&gate, ptm_watch_time(), NULL, PTM_LOST);
-    return gate;
-}
-
-static int receive_reply(service *s, ptm_gate *gate, exchange *row, ptm_reply *r) {
-    struct pollfd p = {.fd = s->sockets[0], .events = POLLIN};
-    while (gate->status == PTM_WAIT) {
-        long long left = gate->deadline_ns - ptm_watch_time();
-        if (left > 0 && poll(&p, 1, (int)((left + PTM_MS - 1) / PTM_MS)) < 0 && errno != EINTR) {
-            ptm_gate_update(gate, ptm_watch_time(), NULL, PTM_LOST);
-            break;
-        }
-        exchange incoming = {0};
-        ssize_t n = recv(p.fd, &incoming, sizeof incoming, 0);
-        long long received = ptm_watch_time();
-        if (n == sizeof incoming) {
-            ptm_reply received_reply = {.request = incoming.request,
-                             .generation = incoming.generation,
-                             .queued_ns = incoming.sent_ns,
-                             .created_ns = gate->created_ns ? gate->created_ns : incoming.sent_ns,
-                             .first_ns = received,
-                             .last_ns = received,
-                             .decoded_ns = ptm_watch_time(),
-                             .complete = true};
-            bool matched = ptm_trace_matches(gate, &received_reply);
-            received_reply.valid = matched && (s->role != TABLE || incoming.count >= 0);
-            received_reply.identity_ns = ptm_watch_time();
-            received_reply.committed_ns = ptm_watch_time();
-            ptm_gate_update(gate, received_reply.committed_ns, &received_reply, PTM_WAIT);
-            if (matched)
-                *r = received_reply;
-            if (gate->status == PTM_ACCEPT)
-                *row = incoming;
-        } else {
-            ptm_gate_update(gate, received, NULL, PTM_WAIT);
-        }
-    }
-    return gate->status == PTM_ACCEPT;
-}
-
-static int start_service(service *s, watch_run *run, int role) {
-    *s = (service){.role = role, .run = run};
-    if (channels(s->sockets))
-        return -1;
-    long long queued = ptm_watch_time();
-    if (start_thread(1 + role, &s->thread, observe, s)) {
-        close(s->sockets[0]);
-        close(s->sockets[1]);
-        return -1;
-    }
-    s->started = true;
-    long long created = ptm_watch_time();
-    exchange row = {.request = 1, .generation = 1, .sent_ns = queued};
-    ptm_gate gate = ptm_gate_new(PTM_HANDSHAKE, 1, 1, queued, created, 0, 0);
-    if (send(s->sockets[0], &row, sizeof row, 0) != sizeof row)
-        return -1;
-    ptm_reply reply = {0};
-    int accepted = receive_reply(s, &gate, &row, &reply);
-    if (append_record("watch/events.jsonl",
-                      "{\"kind\":\"handshake\",\"role\":%d,\"queued\":%lld,\"created\":%lld,\"done\":%"
-                      "lld,\"ok\":%d}\n",
-                      role, queued, created, (long long)gate.terminal_ns, accepted))
-        return -1;
-    return accepted ? 0 : -1;
-}
+#include "watch_services.inc"
 
 /* Only metadata crosses to the consumer. The two stream readers have distinct
  * descriptors. Archive rows come from an independent query after delivery. */
@@ -704,6 +535,7 @@ static int close_reader(reader *r, int expected) {
     return expected && (status || !r->footer || !r->ws) ? -1 : 0;
 }
 
+#ifndef PTM_FIELD_ONLY
 /* In the fixture domain use two kernel pipes and a separately opened
  * archive file. No live log reader, pulse or clock extension is called. */
 static int fixture_delivery(watch_run *run, int endpoint) {
@@ -789,6 +621,7 @@ end:
     return rc;
 }
 
+#endif
 static int log_reader(reader *r, watch_run *run, int endpoint, int lane, time_t first, time_t last) {
     if (run->fixture || !run->until_s || time(NULL) >= run->until_s ||
         start_reader(r, run, endpoint, lane))
@@ -921,7 +754,11 @@ static void *observations(void *context) {
     pthread_t thread;
     int rc = start_thread(6, &thread, consume, &c);
     if (!rc) {
+#ifdef PTM_FIELD_ONLY
+        rc = run->fixture ? -1 : live_delivery(run, pair[1]);
+#else
         rc = run->fixture ? fixture_delivery(run, pair[1]) : live_delivery(run, pair[1]);
+#endif
         atomic_store(&c.done, 1);
         join_thread(thread);
     }
@@ -947,6 +784,7 @@ static int complete_markers(watch_run *run, ptm_readiness *state) {
     return 1;
 }
 
+#ifndef PTM_FIELD_ONLY
 static int simulated_idle(ptm_readiness *state) {
     for (int i = 1; i <= 43; i++) {
         long long now = PTM_SECOND + (i - 1) * PTM_HEALTH_PERIOD_NS;
@@ -977,115 +815,8 @@ static int simulated_idle(ptm_readiness *state) {
     return 0;
 }
 
-static int fresh_transport(watch_run *run, long long now) {
-    if (!permission_current(run, now))
-        return 0;
-    if (run->fixture)
-        return !atomic_load(&run->failed);
-    long long a = atomic_load(&run->primary_ns), b = atomic_load(&run->ws_ns);
-    long long disk = atomic_load(&run->archive_ns);
-    return a && b && disk && now - a < 7 * PTM_SECOND && now - b < 9 * PTM_SECOND &&
-           now - disk <= 45 * PTM_SECOND && !atomic_load(&run->failed);
-}
-
-static int commit(watch_run *run, service services[], ptm_readiness *state, ptm_snapshot *snap,
-                  ptm_conditions *previous, unsigned long long generation) {
-    long long begin = ptm_watch_time(), last = state->health.held ? 0 : state->health.last_ns;
-    exchange rows[SERVICES] = {0};
-    ptm_gate gates[SERVICES];
-    ptm_reply replies[SERVICES] = {0};
-    for (int i = 0; i < PERMISSION; i++) {
-        rows[i].generation = generation;
-        rows[i].request = generation * SERVICES + i;
-        gates[i] = submit(&services[i], &rows[i], begin, last);
-    }
-    int core_ok = receive_reply(&services[CORE], &gates[CORE], &rows[CORE], &replies[CORE]);
-    int permission = permission_current(run, ptm_watch_time());
-    ptm_conditions *sample = &rows[CORE].conditions;
-    long long valid_at = ptm_watch_time();
-    bool complete = core_ok && permission && sample->ac && sample->screen && sample->unlocked &&
-                    sample->lid && !sample->low_power && sample->ws == run->ws &&
-                    sample->ws_birth == run->ws_birth && sample->swapouts >= 0 &&
-                    sample->swap_bytes >= 0 && (sample->pressure == 1 || sample->pressure == 2) &&
-                    sample->thermal == 0 && sample->idle_ms >= 30000 && fresh_transport(run, valid_at);
-    bool paging = previous->swapouts >= 0 &&
-                  (sample->swapouts != previous->swapouts || sample->swap_bytes > previous->swap_bytes);
-    if (core_ok)
-        *previous = *sample;
-    ptm_gate core = ptm_gate_new(PTM_CORE, rows[CORE].request, generation, begin, 0, begin, last);
-    ptm_reply done = replies[CORE];
-    done.queued_ns = done.created_ns = begin;
-    done.identity_ns = valid_at;
-    done.committed_ns = ptm_watch_time();
-    ptm_gate_update(&core, done.committed_ns, &done, complete ? PTM_WAIT : PTM_LOST);
-    if (core.status == PTM_WAIT)
-        ptm_gate_update(&core, ptm_watch_time(), NULL, PTM_LOST);
-    bool was_held = state->health.held;
-    bool ready = ptm_ready_update(state, &core, complete, !paging);
-    const char *reason = !core_ok                                           ? "watch.core-timeout"
-                         : !permission                                      ? "watch.permission"
-                         : !sample->screen                                  ? "watch.screen"
-                         : !sample->unlocked                                ? "watch.console"
-                         : !sample->ac || !sample->lid || sample->low_power ? "watch.power"
-                         : sample->ws != run->ws || sample->ws_birth != run->ws_birth
-                             ? "watch.ws-identity"
-                         : sample->thermal != 0            ? "watch.thermal"
-                         : sample->idle_ms < 30000         ? "watch.active-input"
-                         : !fresh_transport(run, valid_at) ? "watch.route-stale"
-                                                           : "watch.core-blind";
-    if (state->health.held && !was_held)
-        fault(run, reason, 0);
-    if (atomic_load(&run->emergency))
-        return -1;
-    ptm_service_times ct = ptm_trace_get(&services[CORE].trace, &gates[CORE], &replies[CORE]);
-    if (append_record(
-            "watch/events.jsonl",
-            "{\"kind\":\"core\",\"fixture\":%d,\"generation\":%llu,\"queued_ns\":%lld,"
-            "\"reply_ns\":%lld,\"decoded_ns\":%lld,\"identity_ns\":%lld,\"committed_ns\":%lld,"
-            "\"deadline_ns\":%lld,\"status\":%d,\"held\":%d,\"blind_from\":%lld,"
-            "\"blind_until\":%lld,\"permission\":%d,\"screen\":%d,\"console\":%d,\"ac\":%d,"
-            "\"lid\":%d,\"low_power\":%d,\"idle_ms\":%lld,\"thermal\":%d,\"pressure\":%d,"
-            "\"swapouts\":%lld,\"swap_bytes\":%lld,\"qualified\":%d,"
-            "\"timing_schema\":1,\"request_id\":%llu,\"sent_ns\":%lld,\"health_base_ns\":%lld,"
-            "\"request_deadline_ns\":%lld,\"decision_ns\":%lld,\"request_status\":%d,"
-            "\"worker_begin_ns\":%lld,\"worker_end_ns\":%lld}\n",
-            run->fixture, generation, begin, ct.reply_ns,
-            (long long)done.decoded_ns, valid_at, (long long)core.terminal_ns,
-            (long long)core.deadline_ns, core.status, state->health.held,
-            (long long)state->health.blind_from_ns, (long long)state->health.blind_until_ns, permission,
-            sample->screen, sample->unlocked, sample->ac, sample->lid, sample->low_power,
-            sample->idle_ms, sample->thermal, sample->pressure, sample->swapouts, sample->swap_bytes,
-            ready, rows[CORE].request, rows[CORE].sent_ns, last,
-            (long long)gates[CORE].deadline_ns, (long long)gates[CORE].terminal_ns,
-            gates[CORE].status, ct.begin_ns, ct.end_ns))
-        return -1;
-    snap->committed = state->health.last_ns;
-    snap->generation = (long long)generation;
-    snap->condition = ready ? 0 : PTM_WAITING;
-    strlcpy(snap->reason,
-            ready                ? "ok"
-            : state->health.held ? reason
-                                 : "watch.stabilizing",
-            sizeof snap->reason);
-    if (ptm_write_status(run->root, snap))
-        return -1;
-    /* Optional table is checked after core commit. A timeout can never
-       refresh the heartbeat or cancel a healthy target. */
-    int table = receive_reply(&services[TABLE], &gates[TABLE], &rows[TABLE], &replies[TABLE]);
-    ptm_service_times tt = ptm_trace_get(&services[TABLE].trace, &gates[TABLE], &replies[TABLE]);
-    if (append_record("watch/events.jsonl",
-                      "{\"kind\":\"table\",\"generation\":%llu,\"sent_ns\":%lld,\"end_ns\":%lld,"
-                      "\"valid\":%d,\"count\":%d,\"timing_schema\":1,\"request_id\":%llu,"
-                      "\"sample_ns\":%lld,\"health_base_ns\":%lld,\"request_deadline_ns\":%lld,"
-                      "\"decision_ns\":%lld,\"request_status\":%d,\"reply_ns\":%lld,"
-                      "\"worker_begin_ns\":%lld,\"worker_end_ns\":%lld}\n",
-                      generation, rows[TABLE].sent_ns, (long long)gates[TABLE].terminal_ns, table,
-                      table ? rows[TABLE].count : -1, rows[TABLE].request, begin, last,
-                      (long long)gates[TABLE].deadline_ns, (long long)gates[TABLE].terminal_ns,
-                      gates[TABLE].status, tt.reply_ns, tt.begin_ns, tt.end_ns))
-        return -1;
-    return 0;
-}
+#endif
+#include "watch_commit.inc"
 
 int ptm_watch_worker(const char *root) {
     struct stat st;
@@ -1163,6 +894,11 @@ int ptm_watch_worker(const char *root) {
             return 77;
         }
     }
+    run.journal=ptm_journal_open("watch/events.jsonl",&run.failed);
+    if(!run.journal){
+        if(exclusive>=0)close(exclusive);
+        close(lock);return 74;
+    }
     service helpers[SERVICES] = {0};
     int rc = 0;
     pid_t parent = getppid();
@@ -1209,7 +945,11 @@ int ptm_watch_worker(const char *root) {
                     "watch/events.jsonl",
                     "{\"kind\":\"delivery\",\"fixture\":%d,\"receipts\":40,\"mono_ns\":%lld}\n",
                     run.fixture, now) ||
+#ifdef PTM_FIELD_ONLY
+                run.fixture) {
+#else
                 (run.fixture && simulated_idle(&state))) {
+#endif
                 rc = 74;
                 break;
             }
@@ -1225,10 +965,11 @@ int ptm_watch_worker(const char *root) {
         if (!fresh_transport(&run, now) && !state.health.held)
             next = now;
         if (now >= next) {
-            if (commit(&run, helpers, &state, &snap, &previous, ++generation)) {
+            if (commit(&run, helpers, &state, &snap, &previous, ++generation, next)) {
                 rc = 74;
                 break;
             }
+#ifndef PTM_FIELD_ONLY
             if (run.fixture && !snap.condition && !state.qualified) {
                 rc = 70;
                 break;
@@ -1244,8 +985,10 @@ int ptm_watch_worker(const char *root) {
                 state.points = simulated.points;
                 state.qualified = true;
             }
+#endif
             next = state.health.held ? ptm_watch_time() + PTM_SECOND
                                      : state.health.last_ns + PTM_HEALTH_PERIOD_NS;
+            atomic_store(&run.next_core,state.health.held?0:next);
         }
         usleep(10000);
     }
@@ -1270,7 +1013,7 @@ cleanup:
         close(helpers[i].sockets[0]);
         close(helpers[i].sockets[1]);
     }
-    if (atomic_load(&run.failed))
+    if (ptm_journal_close(run.journal) || atomic_load(&run.failed))
         rc = 74;
     if (append_record("watch/events.jsonl", "{\"kind\":\"tail\",\"rc\":%d,\"mono_ns\":%lld}\n", rc,
                       ptm_watch_time()))
@@ -1384,8 +1127,8 @@ int ptm_watch_channel_test(const char *root) {
     if (chdir(root) || mkdir("watch", 0700))
         return 6;
     watch_run run = {.fixture = 1};
-    atomic_store(&run.permission, 1);
-    atomic_store(&run.permission_ns, PTM_SECOND);
+    if(!ptm_access_start(&run.access,1,PTM_SECOND,PTM_SECOND)||
+       !ptm_access_finish(&run.access,1,PTM_SECOND,1,1))return 11;
     if (!permission_current(&run, PTM_SECOND + PTM_HEALTH_LIMIT_NS) ||
         permission_current(&run, PTM_SECOND + PTM_HEALTH_LIMIT_NS + 1))
         return 11;
@@ -1410,7 +1153,7 @@ int ptm_watch_channel_test(const char *root) {
     usleep(80000);
     if (permission_current(&late, ptm_watch_time()))
         return 16;
-    while (!atomic_load(&late.permission_ns) && ptm_watch_time() - before < PTM_SECOND)
+    while (!atomic_load(&late.access.stamp_ns) && ptm_watch_time() - before < PTM_SECOND)
         usleep(1000);
     long long after = ptm_watch_time();
     atomic_store(&late.stopping, 1);
@@ -1418,7 +1161,7 @@ int ptm_watch_channel_test(const char *root) {
     close(permission.sockets[0]);
     close(permission.sockets[1]);
     long long sent = atomic_load(&late.test_request_start);
-    long long end = atomic_load(&late.permission_ns);
+    long long end = atomic_load(&late.access.stamp_ns);
     if (after - before < 240 * PTM_MS || sent < before || end - sent < 240 * PTM_MS ||
         after < end || permission_current(&late, after))
         return 17;

@@ -8,11 +8,6 @@ import sys
 import struct
 import os
 
-def sign(path):
-    subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none', path],
-                   check=True)
-    subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', path], check=True)
-
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -41,7 +36,25 @@ def main(out):
     os.umask(0o077)
     dirs = out / 'Plum Test Monitor.app/Contents'
     lib = out / 'libplum_clock.dylib'
-    sign(lib)
+    if out.name not in ("Debug", "Release") or out.stat().st_mode & 0o077:
+        raise ValueError("expected private fixture build directory")
+    for file in (lib, dirs/'MacOS/ptm-fixture'):
+        if (file.resolve(strict=True) != file or not file.is_file() or
+                file.stat().st_nlink != 1 or file.stat().st_uid != os.getuid()):
+            raise ValueError("expected isolated build inputs")
+    (dirs/'Helpers').mkdir(mode=0o700)
+    def sign_fixture(role):
+        if role == 'clock':
+            path = lib
+        elif role in ('A', 'C'):
+            path = dirs/'Helpers'/('PTM-'+role+'.app')
+        else:
+            raise ValueError("unknown fixture")
+        subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none', path],
+                       check=True, timeout=30)
+        subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', path],
+                       check=True, timeout=30)
+    sign_fixture("clock")
     pins = {'CLOCK': sha(lib)}
     for side in 'AC':
         app = dirs / 'Helpers' / ('PTM-' + side + '.app')
@@ -57,12 +70,13 @@ def main(out):
         exe = root/'MacOS/PlumRTS'
         shutil.copyfile(dirs/'MacOS/ptm-fixture',exe)
         exe.chmod(0o700)
-        sign(app)
+        sign_fixture(side)
         pins[side] = sha(exe)
     if pins['A'] == pins['C']:
         raise ValueError('synthetic sides must have distinct identities')
-    (out/'fixture_pins.h').write_text(''.join(
-        f'#define PTM_FIXTURE_{label} "{value}"\n' for label,value in pins.items()))
+    with (out/'fixture_pins.h').open('x') as header:
+        header.write(''.join(
+            f'#define PTM_FIXTURE_{label} "{value}"\n' for label,value in pins.items()))
 
 if __name__ == '__main__':
     main(Path(sys.argv[1]).resolve(strict=True))

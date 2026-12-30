@@ -122,7 +122,9 @@ static int early(const char *root, sqlite3 *reader, sink *s, const ptm_observati
     return 0;
 }
 static bool append(const char *root, sqlite3 *reader, sink *s, const packet *p) {
-    const ptm_observation *r = &p->row;
+    ptm_observation received=p->row;
+    received.arrived_ns=ptm_watch_time();
+    const ptm_observation *r = &received;
     if (s->fd < 0) {
         char file[PATH_MAX];
         if (p->number != 1 || !file_name(file, root, r->owner.attempt, "jsonl"))
@@ -133,7 +135,7 @@ static bool append(const char *root, sqlite3 *reader, sink *s, const packet *p) 
             return false;
         CC_SHA256_Init(&s->hash);
     }
-    char line[640];
+    char line[1024];
     int n = ptm_window_line(r, line, sizeof line);
     if ((r->front_schema && (r->front_seq != p->number || r->begin_ns < r->owner.launch_ns ||
                              r->begin_ns <= s->last)) ||

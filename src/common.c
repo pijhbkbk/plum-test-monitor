@@ -20,6 +20,7 @@ int ptm_live_valid(void) {
                    "l.supervisor=%d from live_gate l,control c",
                    session, ptm_wall() / 1000000000, getppid());
 }
+#ifndef PTM_FIELD_ONLY
 int ptm_test_hook(const char *role, int id, char *out, size_t cap) {
     if (!simulated)
         return 0;
@@ -31,6 +32,7 @@ int ptm_test_hook(const char *role, int id, char *out, size_t cap) {
         return 0;
     return strlcpy(out, start + 1, cap) < cap;
 }
+#endif
 // Pure comparisons shared with the isolated checks. These helpers never
 // create a service, live grant, target, or interaction.
 bool ptm_same_confirmation(const char *expected, const char *response, const char *preview,

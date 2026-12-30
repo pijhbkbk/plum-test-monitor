@@ -73,7 +73,9 @@ void ptm_watch_environment(ptm_conditions *out) {
     @autoreleasepool {
         *out = (ptm_conditions){.swapouts = -1, .swap_bytes = -1, .idle_ms = -1};
         out->screen = panel(NULL);
+        out->probe_ns[0]=ptm_watch_time();
         out->unlocked = console();
+        out->probe_ns[1]=ptm_watch_time();
         out->low_power = NSProcessInfo.processInfo.lowPowerModeEnabled;
         out->thermal = (int)NSProcessInfo.processInfo.thermalState;
         double idle = INFINITY;
@@ -89,6 +91,7 @@ void ptm_watch_environment(ptm_conditions *out) {
         }
         if (isfinite(idle) && idle >= 0 && idle < 1e12)
             out->idle_ms = (long long)(idle * 1000);
+        out->probe_ns[2]=ptm_watch_time();
         CFTypeRef power = IOPSCopyPowerSourcesInfo();
         if (power) {
             CFStringRef source = IOPSGetProvidingPowerSourceType(power);
@@ -105,6 +108,7 @@ void ptm_watch_environment(ptm_conditions *out) {
                 CFRelease(lid);
             IOObjectRelease(root);
         }
+        out->probe_ns[3]=ptm_watch_time();
         size_t len = sizeof out->pressure;
         if (sysctlbyname("kern.memorystatus_vm_pressure_level", &out->pressure, &len, NULL, 0))
             out->pressure = -1;
@@ -119,7 +123,9 @@ void ptm_watch_environment(ptm_conditions *out) {
             count == HOST_VM_INFO64_COUNT)
             out->swapouts = (long long)vm.swapouts;
         mach_port_deallocate(mach_task_self(), host);
+        out->probe_ns[4]=ptm_watch_time();
         window_server(out);
+        out->probe_ns[5]=ptm_watch_time();
     }
 }
 

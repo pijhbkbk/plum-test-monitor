@@ -29,6 +29,10 @@ typedef struct {
     unsigned front_seq;
     long long begin_ns, front_ns;
     unsigned long long clock_device, clock_inode;
+    // Optional source bracket and independent ingest instant for diagnostic observers.
+    // -1 unavailable; 0 verified absent; 1 eligible instance; 2 still exists.
+    long long cg_begin_ns, cg_end_ns, arrived_ns, permission_generation;
+    int prior_id, surface, level_zero;
 } ptm_observation;
 
 typedef struct {
@@ -36,6 +40,7 @@ typedef struct {
     long long idle_ms, swapouts, swap_bytes;
     int ws;
     long long ws_birth;
+    long long probe_ns[6];
 } ptm_conditions;
 
 typedef struct {

@@ -1,4 +1,5 @@
 #include "assembly.h"
+#include "pack_stage.h"
 #include "score.h"
 #include "watch.h"
 #include <CommonCrypto/CommonDigest.h>
@@ -243,6 +244,8 @@ static bool admitted(void) {
 // Always sign only the outer copy. Keep tool output private and wait for this
 // direct child. No interpreter, environment-supplied arguments or PATH search.
 static bool signature(int job, const ptm_runtime *r, bool verify) {
+    if (!metal_plan || !ptm_pack_build_matches(simulated))
+        return false;
     char *sign[] = {"/usr/bin/codesign", "--force",      "--sign", "-",
                     "--timestamp=none",  (char *)r->app, NULL};
     char *check[] = {"/usr/bin/codesign", "--verify",     "--deep", "--strict",
@@ -341,8 +344,7 @@ static const char *build_pair(int job, const char *dir, ptm_assembly *a) {
         elapsed(job, s->role, "copy", start, !ok);
         if (!ok)
             return i ? "C.copy" : "A.copy";
-        char pin[65];
-        if (!ptm_live_valid() || !ptm_hash(s->path, pin) || !SAME(pin, s->source_sha))
+        if (!ptm_pack_staged(home, job, simulated, s, &a->origin) || !ptm_live_valid())
             return "pre-sign.identity";
         if (inject(job, i ? "sign-C" : "sign-A") || !signature(job, s, false))
             return i ? "C.sign" : "A.sign";
@@ -373,7 +375,8 @@ static bool prepared(int job, const ptm_assembly *a) {
 }
 void ptm_assembly_prepare(void) {
     CHECK(sqlite3_get_autocommit(db));
-    if (!admitted() || ptm_int("select count(*) from assembly"))
+    if (!metal_plan || !ptm_pack_build_matches(simulated) || !admitted() ||
+        ptm_int("select count(*) from assembly"))
         return;
     char dir[PATH_MAX], destination[PATH_MAX];
     ptm_assembly a;

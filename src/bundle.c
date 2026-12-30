@@ -1,8 +1,8 @@
 #include "assembly.h"
+#include "pack_stage.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
-#include <dirent.h>
 #include <mach-o/loader.h>
 #ifdef PTM_FIXTURE_PINS
 #include "fixture_pins.h"
@@ -30,56 +30,6 @@ bool ptm_fixture_source(int role, char path[PATH_MAX], char sha[65]) {
 #endif
 }
 
-static bool exact(const char *p, bool directory, struct stat *s) {
-    char buf[PATH_MAX];
-    return *p == '/' && realpath(p, buf) && SAME(buf, p) && !lstat(p, s) && s->st_uid == getuid() &&
-           !(s->st_mode & 022) &&
-           (directory ? S_ISDIR(s->st_mode) : (S_ISREG(s->st_mode) && s->st_nlink == 1));
-}
-static bool subpath(char out[PATH_MAX], const char *root, const char *name) {
-    int n = snprintf(out, PATH_MAX, "%s/%s", root, name);
-    return n > 0 && n < PATH_MAX;
-}
-// The R10 layout has exactly these entries. In particular do not clone an
-// arbitrary tree, traverse a link, or accept an additional pack or override.
-static bool layout(const char *app) {
-    static const struct {
-        const char *name;
-        int count;
-    } dirs[] = {{"", 1},
-                {"Contents", 5},
-                {"Contents/MacOS", 1},
-                {"Contents/Resources", 1},
-                {"Contents/Frameworks", 1},
-                {"Contents/_CodeSignature", 1}};
-    const char *files[] = {PTM_BUNDLE_EXE, PTM_BUNDLE_PCK, PTM_BUNDLE_LIB, PTM_BUNDLE_INFO,
-                           PTM_BUNDLE_SEAL};
-    struct stat st;
-    char path[PATH_MAX];
-    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) {
-        if (i && !subpath(path, app, dirs[i].name))
-            return false;
-        const char *root = i ? path : app;
-        if (!exact(root, true, &st))
-            return false;
-        DIR *d = opendir(root);
-        if (!d)
-            return false;
-        int count = 0;
-        errno = 0;
-        struct dirent *e;
-        while ((e = readdir(d)))
-            if (!SAME(e->d_name, ".") && !SAME(e->d_name, ".."))
-                count++;
-        int err = errno;
-        if (closedir(d) || err || count != dirs[i].count)
-            return false;
-    }
-    for (size_t i = 0; i < sizeof files / sizeof *files; i++)
-        if (!subpath(path, app, files[i]) || !exact(path, false, &st))
-            return false;
-    return true;
-}
 static bool prefix_digest(int fd, size_t n, char hex[65]) {
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
@@ -105,7 +55,7 @@ static bool prefix_digest(int fd, size_t n, char hex[65]) {
 bool ptm_executable(const char *path, char code[65]) {
     struct stat st;
     struct mach_header_64 h;
-    if (!exact(path, false, &st) || access(path, X_OK) || st.st_size < 64 ||
+    if (!ptm_bundle_exact(path, false, &st) || access(path, X_OK) || st.st_size < 64 ||
         st.st_size > 512 * 1024 * 1024)
         return false;
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
@@ -219,7 +169,7 @@ bool ptm_check_source(int fixture, ptm_runtime *app) {
     if (!role || n <= m || !SAME(app->source + n - m, suffix))
         return false;
     strlcpy(root, app->source, n - m + 1);
-    if (n - m < 5 || !SAME(root + n - m - 4, ".app") || !layout(root))
+    if (n - m < 5 || !SAME(root + n - m - 4, ".app") || !ptm_bundle_layout(root, true))
         return false;
     if (!fixture && (strstr(root, "/assembly/A/") || strstr(root, "/assembly/C/")))
         return false;
@@ -238,19 +188,21 @@ bool ptm_check_source(int fixture, ptm_runtime *app) {
         strlcpy(app->identifier, "local.plum.r4lab", sizeof app->identifier);
     }
     return SAME(pin, app->source_sha) && ptm_hash(app->source, hash) && SAME(pin, hash) &&
-           ptm_executable(app->source, app->code_sha) && subpath(path, root, PTM_BUNDLE_INFO) &&
+           ptm_executable(app->source, app->code_sha) &&
+           ptm_bundle_subpath(path, root, PTM_BUNDLE_INFO) &&
            ptm_hash(path, app->plist_sha) && plist_ok(path, app->identifier) &&
-           subpath(path, root, PTM_BUNDLE_LIB) && ptm_hash(path, hash) && SAME(hash, app->clock_sha) &&
+           ptm_bundle_subpath(path, root, PTM_BUNDLE_LIB) && ptm_hash(path, hash) &&
+           SAME(hash, app->clock_sha) &&
            signed_item(path, NULL) && signed_item(root, app->identifier);
 }
 bool ptm_app_paths(ptm_runtime *app, const char *parent) {
     int n = snprintf(app->app, PATH_MAX, "%s/%c/PlumRTS.app", parent, app->role);
-    return n > 0 && n < PATH_MAX && subpath(app->path, app->app, PTM_BUNDLE_EXE) &&
-           subpath(app->clock, app->app, PTM_BUNDLE_LIB);
+    return n > 0 && n < PATH_MAX && ptm_bundle_subpath(app->path, app->app, PTM_BUNDLE_EXE) &&
+           ptm_bundle_subpath(app->clock, app->app, PTM_BUNDLE_LIB);
 }
 static bool copy_pinned(const char *source, const char *dest, const char *pin, mode_t mode) {
     struct stat st, original;
-    if (!exact(source, false, &st))
+    if (!ptm_bundle_exact(source, false, &st))
         return false;
     int in = open(source, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (in < 0)
@@ -286,7 +238,7 @@ static bool copy_pinned(const char *source, const char *dest, const char *pin, m
         ok = false;
     close(in);
     char hash[65];
-    return ok && exact(dest, false, &st) && st.st_dev == original.st_dev &&
+    return ok && ptm_bundle_exact(dest, false, &st) && st.st_dev == original.st_dev &&
            st.st_ino != original.st_ino && ptm_hash(dest, hash) && SAME(hash, pin);
 }
 bool ptm_copy_bundle(ptm_runtime *app, const ptm_export_proof *origin) {
@@ -300,36 +252,39 @@ bool ptm_copy_bundle(ptm_runtime *app, const ptm_export_proof *origin) {
         return false;
     const char *dirs[] = {"Contents", "Contents/MacOS", "Contents/Resources", "Contents/Frameworks"};
     for (size_t i = 0; i < sizeof dirs / sizeof *dirs; ++i)
-        if (!subpath(path, app->app, dirs[i]) || mkdir(path, 0700))
+        if (!ptm_bundle_subpath(path, app->app, dirs[i]) || mkdir(path, 0700))
             return false;
     size_t n = strlen(app->source);
     if (n <= sizeof PTM_BUNDLE_EXE)
         return false;
     strlcpy(root, app->source, n - sizeof PTM_BUNDLE_EXE + 1);
     char hash[65];
-    return subpath(source, root, PTM_BUNDLE_INFO) && subpath(path, app->app, PTM_BUNDLE_INFO) &&
-           copy_pinned(source, path, app->plist_sha, 0600) && subpath(source, root, PTM_BUNDLE_LIB) &&
+    return ptm_bundle_subpath(source, root, PTM_BUNDLE_INFO) &&
+           ptm_bundle_subpath(path, app->app, PTM_BUNDLE_INFO) &&
+           copy_pinned(source, path, app->plist_sha, 0600) &&
+           ptm_bundle_subpath(source, root, PTM_BUNDLE_LIB) &&
            copy_pinned(source, app->clock, app->clock_sha, 0700) && signed_item(app->clock, NULL) &&
-           subpath(path, app->app, PTM_BUNDLE_PCK) &&
+           ptm_bundle_subpath(path, app->app, PTM_BUNDLE_PCK) &&
            copy_pinned(origin->file, path, origin->pack, 0600) &&
            copy_pinned(app->source, app->path, app->source_sha, 0700) &&
            ptm_executable(app->path, hash) && SAME(hash, app->code_sha);
 }
 bool ptm_check_runtime(int fixture, ptm_runtime *app, const ptm_export_proof *origin) {
-    if (!ptm_check_source(fixture, app) || !layout(app->app))
+    if (!ptm_check_source(fixture, app) || !ptm_bundle_layout(app->app, true))
         return false;
     struct stat exe, clock, pack, src;
     char path[PATH_MAX], hash[65];
-    if (!exact(app->path, false, &exe) || !exact(app->clock, false, &clock) ||
-        !subpath(path, app->app, PTM_BUNDLE_PCK) || !exact(path, false, &pack) ||
-        !exact(origin->file, false, &src) || pack.st_dev != src.st_dev || pack.st_ino == src.st_ino ||
+    if (!ptm_bundle_exact(app->path, false, &exe) || !ptm_bundle_exact(app->clock, false, &clock) ||
+        !ptm_bundle_subpath(path, app->app, PTM_BUNDLE_PCK) || !ptm_bundle_exact(path, false, &pack) ||
+        !ptm_bundle_exact(origin->file, false, &src) || pack.st_dev != src.st_dev ||
+        pack.st_ino == src.st_ino ||
         !ptm_hash(path, hash) || !SAME(hash, origin->pack) ||
-        !subpath(path, app->app, PTM_BUNDLE_INFO) || !ptm_hash(path, hash) ||
+        !ptm_bundle_subpath(path, app->app, PTM_BUNDLE_INFO) || !ptm_hash(path, hash) ||
         !SAME(hash, app->plist_sha) || !plist_ok(path, app->identifier) ||
         !ptm_executable(app->path, hash) || !SAME(hash, app->code_sha) || !ptm_hash(app->clock, hash) ||
         !SAME(hash, app->clock_sha) || !signed_item(app->clock, NULL) ||
         !signed_item(app->app, app->identifier) || !ptm_hash(app->path, app->launch_sha) ||
-        !subpath(path, app->app, PTM_BUNDLE_SEAL) || !ptm_hash(path, app->resources_sha))
+        !ptm_bundle_subpath(path, app->app, PTM_BUNDLE_SEAL) || !ptm_hash(path, app->resources_sha))
         return false;
     app->dev = (uint32_t)exe.st_dev;
     app->inode = exe.st_ino;
