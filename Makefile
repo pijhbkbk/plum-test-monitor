@@ -49,7 +49,7 @@ verify:
 	@set -e; plutil -lint "$(APP)/Contents/Info.plist"; for f in "$(BIN)"/*; do file "$$f"; lipo -archs "$$f"; test "$$(lipo -archs "$$f")" = arm64; otool -L "$$f"; codesign --verify --strict --verbose=2 "$$f"; shasum -a 256 "$$f"; done
 	codesign --verify --deep --strict --verbose=2 "$(APP)"
 RESULT ?= $(OUT)/checks-$(MODE)
-test: test-monitor-boundaries
+test: test-monitor-boundaries test-observation
 	@mkdir -p "$(TMPDIR)" "$(RESULT)" "$(B)"
 	$(CC) $(FLAGS) src/common.c tests/core_test.c -lsqlite3 -o "$(B)/core-test"
 	"$(B)/core-test" > "$(RESULT)/core.log"
@@ -155,3 +155,18 @@ test-monitor-boundaries:
 	"$(B)/monitor-boundary" > "$(RESULT)/monitor-boundary.log"
 	$(CC) $(FLAGS) tests/monitor_queues.c src/watch.c src/adapter.c -lsqlite3 -o "$(B)/monitor-queues"
 	"$(B)/monitor-queues" > "$(RESULT)/monitor-queues.log"
+
+# Test executables only. No GUI bridge, live helper or engine is launched.
+.PHONY: test-observation
+OBSERVATION_DIR := $(RESULT)/observation
+OBSERVATION_SOURCES := src/watch.c src/window_io.c src/adapter.c
+test-observation:
+	@mkdir -p "$(TMPDIR)" "$(RESULT)"
+	@mkdir -m 700 "$(OBSERVATION_DIR)"
+	$(CC) $(FLAGS) tests/watch_launch_test.c $(OBSERVATION_SOURCES) -lsqlite3 -o "$(OBSERVATION_DIR)/lookup"
+	"$(OBSERVATION_DIR)/lookup"
+	$(CC) $(FLAGS) tests/watch_observation_test.c $(OBSERVATION_SOURCES) -lsqlite3 -o "$(OBSERVATION_DIR)/windows"
+	"$(OBSERVATION_DIR)/windows" "$(OBSERVATION_DIR)/window-data"
+	$(CC) $(FLAGS) -DPTM_WATCH_TEST tests/watch_reader_test.c $(OBSERVATION_SOURCES) -lsqlite3 -o "$(OBSERVATION_DIR)/reader"
+	"$(OBSERVATION_DIR)/reader" "$(OBSERVATION_DIR)/reader-data"
+	python3 -IB tests/audit_observation.py "$(OBSERVATION_DIR)"
