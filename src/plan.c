@@ -1,3 +1,4 @@
+#include "assembly.h"
 #include "adapter.h"
 #include "metal.h"
 #include "ptm.h"
@@ -108,7 +109,13 @@ void ptm_plan(const char *data) {
     int n = ptm_int("select count(*) from steps");
     for (int i = 1; i <= n; i++) {
         char path[PATH_MAX], sha[65];
-        if (!ptm_image(ptm_text("select spec->>'image' from steps where ord=%d", i),
+        if (metal_plan && simulated && i >= 6) {
+            int role = ptm_metal_role(ptm_text("select id from steps where ord=%d", i));
+            char expected[65];
+            if (!ptm_fixture_source(role, path, expected) || !ptm_hash(path, sha) ||
+                !SAME(expected, sha))
+                ptm_die("演练程序与构建时固定的副本不符");
+        } else if (!ptm_image(ptm_text("select spec->>'image' from steps where ord=%d", i),
                        ptm_text("select spec->>'sha256' from steps where ord=%d", i), path) ||
             !ptm_hash(path, sha))
             ptm_die("镜像未绑定或身份不符");

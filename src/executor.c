@@ -1,3 +1,4 @@
+#include "assembly.h"
 #include "adapter.h"
 #include "metal.h"
 #include "pairs.h"
@@ -22,6 +23,7 @@ static void snapshot(void) {
         "('中断','功能失败')),'restarts',(select count(*) from attempts where previous>0),"
         "'blocked',(select count(*) from steps where block!='' or state='unknown'),"
         "'watch',coalesce((select value from run_facts where key='watch'),''),"
+        "'assembly',json((select value from run_facts where key='assembly')),"
         "'roles',(select "
         "json_group_array(json_object('role',role,'failures',failures,'version',version)) from roles "
         "where pending),"
@@ -44,6 +46,7 @@ static void snapshot(void) {
 // The crash hooks have no effect in the native program domain. Each
 // checkpoint is consumed once, outside SQLite, so restart actually recovers.
 static void interrupt_once(const char *window) {
+#ifndef PTM_FIELD_ONLY
     const char *test_window = getenv("PTM_TEST_WINDOW");
     if (simulated && test_window && SAME(window, test_window)) {
         int fd = open("interrupted", O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600);
@@ -53,6 +56,9 @@ static void interrupt_once(const char *window) {
             _exit(79);
         }
     }
+#else
+    (void)window;
+#endif
 }
 static void commands(void) {
     while (ptm_int("select count(*) from commands where ack is null")) {
@@ -105,6 +111,7 @@ static void commands(void) {
 typedef struct {
     int id, generation, verdict;
     i64 runtime;
+    ptm_smoke_note smoke;
     char proof[65], checkpoint[64], detail[256];
 } observation;
 
@@ -140,8 +147,21 @@ static observation verify_next(void) {
                 metal_plan, id)) {
         if (metal_plan) {
             char why[4096] = {0};
-            obs.verdict = ptm_metal_verify(home, id, simulated, why, sizeof why);
+            obs.verdict = ptm_metal_verify_noted(home, id, simulated, why, sizeof why, &obs.smoke);
+            if (!obs.verdict && !ptm_assembly_pair(id)) {
+                strlcpy(why, "pair.assembly.evidence", sizeof why);
+                obs.verdict = 2;
+            }
             strlcpy(obs.detail, why, sizeof obs.detail);
+            if (!simulated && obs.verdict && *why) {
+                snprintf(path, sizeof path, "attempts/%d/verification-%d.txt",id,obs.generation);
+                int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,0600);
+                bool saved = fd >= 0 && write(fd, why, strlen(why)) == (ssize_t)strlen(why);
+                if (fd >= 0 && close(fd))
+                    saved = false;
+                if (!saved)
+                    ptm_event(id,"gap","private verification note unavailable");
+            }
             snprintf(path, sizeof path, "attempts/%d/metal-result.json", id);
             if (!ptm_hash(path, obs.proof))
                 obs.verdict = 2;
@@ -221,12 +241,34 @@ static void settle(const observation *obs) {
                                 : !strncmp(reason, "proof.", 6) ? "verifier"
                                                                 : "host";
         const char *evidence = obs->checkpoint;
+        const char *signature = reason;
+        bool noted = metal_plan && raw == 256 && !*cause && SAME(reason, "target.exit.1") &&
+                     (obs->smoke.kind == PTM_SMOKE_DRAW_MISMATCH ||
+                      obs->smoke.kind == PTM_SMOKE_FOCUS_DRIFT);
+        if (noted)
+            signature = obs->smoke.kind == PTM_SMOKE_DRAW_MISMATCH
+                            ? "scene.draw_mismatch" : "scene.window_drift.focus";
         ptm_sql("insert into failure_signatures select "
                 "%d,run,s.id,s.unit,coalesce(s.spec->>'side',''),coalesce(s.spec->>'mode',''),coalesce("
-                "s.spec->>'stage',s.id),%Q,%Q,%Q,%Q,'symptom-only' from steps s,control where s.id=%Q",
-                id, evidence, component, reason, reason, point);
+                "s.spec->>'stage',s.id),%Q,%Q,%Q,%Q,%Q from steps s,control where s.id=%Q",
+                id, evidence, component, reason, signature,
+                noted ? "scene-prefix" : "symptom-only", point);
+        /* Retain the approved retry ceiling on the process symptom. Count
+         * more specific scene observations separately, never as votes for a cause. */
+        if (noted) {
+            int n = ptm_int("select count(*) from failure_signatures where point=%Q and checkpoint=%Q "
+                            "and component=%Q and signature=%Q and attempt>coalesce((select max(id) "
+                            "from attempts where point=%Q and result='已完成'),0)",
+                            point, evidence, component, signature, point);
+            ptm_event(id, "scene-observation",
+                      ptm_text("select json_object('symptom',%Q,'scene_signature',%Q,'scene_count',%d,"
+                               "'last_frame',%d,'end_focus_lost',%d,'window_rejected',%d,"
+                               "'window_reason',%Q,'eligible',0,'retry_basis','process-symptom')",
+                               reason, signature, n, obs->smoke.last_frame, obs->smoke.end_focus_lost,
+                               obs->smoke.window_rejected, obs->smoke.window_reason));
+        }
         count = ptm_int("select count(*) from failure_signatures where point=%Q and checkpoint=%Q and "
-                        "component=%Q and signature=%Q and attempt>coalesce((select max(id) from "
+                        "component=%Q and symptom=%Q and attempt>coalesce((select max(id) from "
                         "attempts where point=%Q and result='已完成'),0)",
                         point, evidence, component, reason, point);
         if (count >= 3)
@@ -292,6 +334,8 @@ static int dispatch(void) {
     }
     if (!*point)
         return 0;
+    if (metal_plan && ptm_metal_role(point) > 0 && !ptm_int("select count(*) from assembly"))
+        return -1;
     ptm_sql("insert into attempts(point,previous,ordinal,phase,start_ns,started_mono,boot) select "
             "%Q,coalesce(max(id),0),count(*)+1,'intent',%lld,%lld,%Q from attempts where point=%Q",
             point, ptm_wall(), ptm_now(), session, point);
@@ -366,11 +410,17 @@ void ptm_executor(void) {
         ptm_route();
         int sent = watch ? 0 : dispatch();
         ptm_sql("commit");
-        if (sent)
+        if (sent > 0)
             interrupt_once("intent");
         if (id) {
             interrupt_once("post-commit");
             ptm_event(id, "durable", "sqlite-full");
+        }
+        if (sent < 0) {
+            // No target exists. The ledger is unlocked; the independent host,
+            // watch and supervisor remain live throughout packaging.
+            ptm_assembly_prepare();
+            sent = 0;
         }
         i64 seq = ptm_int("select max(seq) from events");
         if (seq != shown) {

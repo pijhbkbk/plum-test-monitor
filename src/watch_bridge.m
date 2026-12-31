@@ -1,4 +1,8 @@
 #import "watch_internal.h"
+#import "front_sample.h"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <time.h>
 #import <AppKit/AppKit.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/ps/IOPowerSources.h>
@@ -69,7 +73,9 @@ void ptm_watch_environment(ptm_conditions *out) {
     @autoreleasepool {
         *out = (ptm_conditions){.swapouts = -1, .swap_bytes = -1, .idle_ms = -1};
         out->screen = panel(NULL);
+        out->probe_ns[0]=ptm_watch_time();
         out->unlocked = console();
+        out->probe_ns[1]=ptm_watch_time();
         out->low_power = NSProcessInfo.processInfo.lowPowerModeEnabled;
         out->thermal = (int)NSProcessInfo.processInfo.thermalState;
         double idle = INFINITY;
@@ -85,6 +91,7 @@ void ptm_watch_environment(ptm_conditions *out) {
         }
         if (isfinite(idle) && idle >= 0 && idle < 1e12)
             out->idle_ms = (long long)(idle * 1000);
+        out->probe_ns[2]=ptm_watch_time();
         CFTypeRef power = IOPSCopyPowerSourcesInfo();
         if (power) {
             CFStringRef source = IOPSGetProvidingPowerSourceType(power);
@@ -101,6 +108,7 @@ void ptm_watch_environment(ptm_conditions *out) {
                 CFRelease(lid);
             IOObjectRelease(root);
         }
+        out->probe_ns[3]=ptm_watch_time();
         size_t len = sizeof out->pressure;
         if (sysctlbyname("kern.memorystatus_vm_pressure_level", &out->pressure, &len, NULL, 0))
             out->pressure = -1;
@@ -115,24 +123,181 @@ void ptm_watch_environment(ptm_conditions *out) {
             count == HOST_VM_INFO64_COUNT)
             out->swapouts = (long long)vm.swapouts;
         mach_port_deallocate(mach_task_self(), host);
+        out->probe_ns[4]=ptm_watch_time();
         window_server(out);
+        out->probe_ns[5]=ptm_watch_time();
     }
+}
+
+/* Only the main run loop reads the frontmost application. The health,
+ * permission, log and window workers remain independent. A cross-thread
+ * call can return late, but cannot populate a later request. */
+static pthread_mutex_t front_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t front_ready = PTHREAD_COND_INITIALIZER;
+static ptm_front_slot front;
+static CFRunLoopSourceRef front_source;
+static atomic_bool worker_done;
+static int worker_result;
+
+static void capture_front(void *context) {
+    (void)context;
+    if (atomic_load(&worker_done)) {
+        CFRunLoopStop(CFRunLoopGetMain());
+        return;
+    }
+    pthread_mutex_lock(&front_lock);
+    uint64_t seq = front.pending && !front.answered ? front.sequence : 0;
+    pthread_mutex_unlock(&front_lock);
+    if (!seq)
+        return;
+    @autoreleasepool {
+#ifdef PTM_FRONT_TEST
+        int pid = ptm_front_test_pid();
+#else
+        NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+        int pid = app ? app.processIdentifier : -1;
+#endif
+        long long now = ptm_watch_time();
+        pthread_mutex_lock(&front_lock);
+        if (ptm_front_reply(&front, seq, pid, now))
+            pthread_cond_signal(&front_ready);
+        pthread_mutex_unlock(&front_lock);
+    }
+}
+
+static void wake_main(void) {
+    CFRunLoopSourceSignal(front_source);
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+
+#ifdef PTM_FRONT_TEST
+void ptm_front_test_wake(void) { wake_main(); }
+uint64_t ptm_front_test_pending(void) {
+    pthread_mutex_lock(&front_lock);
+    uint64_t seq = front.pending ? front.sequence : 0;
+    pthread_mutex_unlock(&front_lock);
+    return seq;
+}
+#endif
+
+static int foreground(ptm_observation *out) {
+    const ptm_instance *id = &out->owner;
+    long long begin = out->begin_ns;
+    if (!front_source || pthread_main_np())
+        return PTM_FRONT_UNKNOWN;
+    pthread_mutex_lock(&front_lock);
+    if (!ptm_front_begin(&front, id->attempt, id->pid, id->birth_us, begin)) {
+        pthread_mutex_unlock(&front_lock);
+        return PTM_FRONT_UNKNOWN;
+    }
+    wake_main();
+    while (!front.answered) {
+        long long now = ptm_watch_time();
+        if (now < begin || now - begin >= 240 * PTM_MS)
+            break;
+        struct timespec remaining = {.tv_nsec = (long)(240 * PTM_MS - (now - begin))};
+        if (pthread_cond_timedwait_relative_np(&front_ready, &front_lock, &remaining))
+            break;
+    }
+    long long now = ptm_watch_time();
+    out->front_ns = front.sampled_ns;
+    out->front_raw = ptm_front_raw(&front, id->attempt, id->pid, id->birth_us, now);
+    int result = ptm_front_take(&front, id->attempt, id->pid, id->birth_us, now);
+    pthread_mutex_unlock(&front_lock);
+    return result;
+}
+
+static void *supervise(void *arg) {
+    @autoreleasepool {
+        worker_result = ptm_watch_worker((const char *)arg);
+    }
+    atomic_store(&worker_done, true);
+    wake_main();
+    return NULL;
+}
+
+/* Process entry only. root is argv storage. The source survives until the
+ * worker has joined all consumers. No app activation or permission prompt. */
+int ptm_watch_main(const char *root) {
+    if (!root || !pthread_main_np() || front_source)
+        return 64;
+    CFRunLoopSourceContext ctx = {0};
+    ctx.perform = capture_front;
+    CFRunLoopRef loop = CFRunLoopGetMain();
+    front_source = CFRunLoopSourceCreate(NULL, 1, &ctx);
+    if (!front_source)
+        return 70;
+    CFRunLoopAddSource(loop, front_source, kCFRunLoopDefaultMode);
+    atomic_store(&worker_done, false);
+    pthread_t thread;
+    int result = 70;
+    bool start = true;
+#ifdef PTM_FRONT_TEST
+    start = !ptm_front_test_fail(0);
+#endif
+    if (start && !pthread_create(&thread, NULL, supervise, (void *)root)) {
+        bool aborted = false;
+        while (!atomic_load(&worker_done)) {
+            @autoreleasepool {
+                // Returning after each source could hide a stop requested by
+                // that very callback (HandledSource wins over Stopped).
+                SInt32 rc = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false);
+                if (!atomic_load(&worker_done) &&
+                    (rc == kCFRunLoopRunStopped || rc == kCFRunLoopRunFinished)) {
+                    aborted = true;
+                    ptm_watch_cancel();
+                    break;
+                }
+            }
+        }
+        if (pthread_join(thread, NULL))
+            abort(); // Never release the source while any worker can signal it.
+        if (!aborted)
+            result = worker_result;
+    }
+    CFRunLoopRemoveSource(loop, front_source, kCFRunLoopDefaultMode);
+    CFRunLoopSourceInvalidate(front_source);
+    CFRelease(front_source);
+    front_source = NULL;
+    return result;
 }
 
 void ptm_watch_desktop(ptm_observation *out) {
     @autoreleasepool {
+        out->front_raw = PTM_FRONT_UNKNOWN;
+        out->foreground = foreground(out);
+#ifdef PTM_FRONT_TEST
+        ptm_front_test_window(out);
+        return;
+#endif
         CGRect screen = CGRectZero;
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
         out->display = panel(&screen) && console();
-        out->focused =
-            NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == out->owner.pid;
         if (!out->display || !out->permission)
             return;
+        /* An on-screen list cannot prove destruction of an old number.
+         * Enumerate metadata only. Never retain unrelated window identities,
+         * bounds, titles or application names. A failed/empty list is unknown. */
+        out->cg_begin_ns = ptm_watch_time();
+        CGWindowListOption scope = out->observation_schema ? kCGWindowListOptionAll
+                                                           : kCGWindowListOptionOnScreenOnly;
         NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
-            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+            scope | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        bool prior_present = false;
+        bool complete = windows.count > 0;
         for (NSDictionary *window in windows) {
-            if ([window[(__bridge NSString *)kCGWindowOwnerPID] intValue] != out->owner.pid ||
-                [window[(__bridge NSString *)kCGWindowLayer] intValue] != 0)
+            NSNumber *owner = window[(__bridge NSString *)kCGWindowOwnerPID];
+            NSNumber *number = window[(__bridge NSString *)kCGWindowNumber];
+            NSNumber *level = window[(__bridge NSString *)kCGWindowLayer];
+            if (!owner || !number || !level) {
+                complete = false;
+                continue;
+            }
+            if (out->prior_id && number.intValue == out->prior_id)
+                prior_present = true;
+            if (owner.intValue != out->owner.pid || level.intValue != 0)
+                continue;
+            ++out->level_zero;
+            if (out->observation_schema && ![window[(__bridge NSString *)kCGWindowIsOnscreen] boolValue])
                 continue;
             CGRect rect;
             if (!CGRectMakeWithDictionaryRepresentation(
@@ -144,9 +309,17 @@ void ptm_watch_desktop(ptm_observation *out) {
             out->y = (int)rect.origin.y;
             out->width = (int)rect.size.width;
             out->height = (int)rect.size.height;
-            out->window_id = [window[(__bridge NSString *)kCGWindowNumber] intValue];
+            out->window_id = number.intValue;
             ++out->onsite;
         }
+        out->cg_end_ns = ptm_watch_time();
+        if (complete && out->onsite == 1 && out->level_zero == 1 && out->window_id > 0 &&
+            (!out->prior_id || out->window_id == out->prior_id))
+            out->surface = 1;
+        else if (prior_present || out->level_zero)
+            out->surface = 2;
+        else if (complete && out->prior_id)
+            out->surface = 0;
     }
 }
 

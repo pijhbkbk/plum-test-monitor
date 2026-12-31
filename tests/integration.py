@@ -333,6 +333,25 @@ def safety():
         require(not read(r)['attempts'],'expired launch')
 
 
+def cases_cli():
+    """Repeat the lifecycle test without invoking the panel or claiming UI coverage."""
+    with trial('menu','demo') as r:
+        once(r)
+        initial=read(r)
+        require(initial['pending']==1 and len(initial['attempts'])==6,'offline decision')
+        run('shutdown',r)
+        run('resume',r)
+        wait(lambda:len(db_rows(r,"select seq from events where kind='executor'"))==2)
+        require(read(r)==initial,'ticket changed after service restart')
+    check_demo(r,False)
+    with trial('offline',plan('slow','ok'),terminal=True) as r:
+        wait(lambda:db_rows(r,"select pid from attempts where phase='live'"))
+        require(len(read(r)['attempts'])==1 and not (r/'done').exists(),'not in progress')
+        once(r)
+    require(parsed('offline',r)['handoffs']==[1,2],'background')
+    print('NOT_RUN: PTM-08 and PTM-24 GUI parts, UI reconnect and UI exports. CLI controls passed.')
+
+
 def cases_ui():
     screen=out/'screen'
     r=raw_dir/'menu'
@@ -353,23 +372,7 @@ def cases_ui():
     finally:
         if (r/'pids.txt').exists():
             run('shutdown',r)
-    snapshots=snapshot_checks(exe,r,raw_dir/'cuts')
-    for cut in snapshots:
-        k=cut['phase']
-        open_zip(raw_dir/'cuts'/(k+'.zip'),out/('cut-'+k))
-    (out/'cuts.json').write_text(json.dumps(snapshots,ensure_ascii=False,indent=2))
-    d=parsed('menu',r)
-    require(d['history']=={'recover':[1,2],'gate':[3,4,5],'independent':[6]} and
-            d['pending']=={'gate':[5]} and d['handoffs']==[2,6] and d['accepted_retries']==0,'ui')
-    root=out/'menu'
-    events=[json.loads(s) for s in (root/'events.jsonl').read_text().splitlines()]
-    require([e['detail'] for e in events if e['kind']=='handoff'][0]=='未复现','classification')
-    record(2,'#1 信号 9，#2 未复现且交接，原失败仍可查','menu')
-    record(4,'#3 至 #5 同类 3 次，待决 1，自动第 4 次 0，独立项 #6 成功','menu','screen')
-    require(all((root/'streams/1'/f).stat().st_size for f in
-                ('stdout.log','stderr.log','program.log','cleanup.log')),'companion')
-    record(5,'#1 双路输出、程序和清理日志均非空，主因只记 1 次','menu')
-    record(8,'关闭面板、退出 UI 并重启后台，原 gate v1 仍待决，无新增派发','menu','screen')
+    check_demo(r,True)
     with trial('offline',plan('slow','ok'),terminal=True) as r:
         wait(lambda:db_rows(r,"select pid from attempts where phase='live'"))
         before=len(read(r)['attempts'])
@@ -383,6 +386,27 @@ def cases_ui():
         once(r)
     require(parsed('offline',r)['handoffs']==[1,2],'background')
     record(24,'PATH 无解释器，伪终端和真实 UI 在运行中退出，两次交接成功；重连读取与导出另核','offline','menu','screen')
+
+
+def check_demo(r,panel):
+    snapshots=snapshot_checks(exe,r,raw_dir/'cuts')
+    for cut in snapshots:
+        k=cut['phase']
+        open_zip(raw_dir/'cuts'/(k+'.zip'),out/('cut-'+k))
+    (out/'cuts.json').write_text(json.dumps(snapshots,ensure_ascii=False,indent=2))
+    d=parsed('menu',r)
+    require(d['history']=={'recover':[1,2],'gate':[3,4,5],'independent':[6]} and
+            d['pending']=={'gate':[5]} and d['handoffs']==[2,6] and d['accepted_retries']==0,'ui')
+    root=out/'menu'
+    events=[json.loads(s) for s in (root/'events.jsonl').read_text().splitlines()]
+    require([e['detail'] for e in events if e['kind']=='handoff'][0]=='未复现','classification')
+    record(2,'#1 信号 9，#2 未复现且交接，原失败仍可查','menu')
+    record(4,'#3 至 #5 同类 3 次，待决 1，自动第 4 次 0，独立项 #6 成功','menu',*(['screen'] if panel else []))
+    require(all((root/'streams/1'/f).stat().st_size for f in
+                ('stdout.log','stderr.log','program.log','cleanup.log')),'companion')
+    record(5,'#1 双路输出、程序和清理日志均非空，主因只记 1 次','menu')
+    if panel:
+        record(8,'关闭面板、退出 UI 并重启后台，原 gate v1 仍待决，无新增派发','menu','screen')
 
 
 def negative_checks():
@@ -449,7 +473,12 @@ if __name__=='__main__':
     windows()
     output()
     safety()
-    cases_ui()
+    offline = os.environ.get("PTM_OFFLINE_ONLY") == "1"
+    if offline:
+        cases_cli()
+    else:
+        cases_ui()
     negative_checks()
-    require(sorted(outcomes)==[i for i in range(1,25) if i not in (16,21,22)],'case coverage')
+    omitted = (8,16,21,22,24) if offline else (16,21,22)
+    require(sorted(outcomes)==[i for i in range(1,25) if i not in omitted],'case coverage')
     print('integration',len(outcomes),'cases plus independent controls')

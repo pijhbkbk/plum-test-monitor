@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <libproc.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -268,6 +269,10 @@ static uint64_t lookup_birth(const struct proc_bsdinfo *info) {
     return info->pbi_start_tvsec * UINT64_C(1000000) + info->pbi_start_tvusec;
 }
 
+static const char *missing_process(int status) {
+    return status==EPERM || status==EACCES ? "denied" : "denied_or_gone";
+}
+
 static void collect_process(process_sample *p) {
     ptm_counters *c = &p->counters;
     p->footprint = p->rss = PTM_NO_READING;
@@ -279,7 +284,7 @@ static void collect_process(process_sample *p) {
     p->status = "denied_or_gone";
     errno = 0;
     if (proc_pidinfo(c->pid,PROC_PIDTASKALLINFO,0,&info,sizeof info) != sizeof info) {
-        if (errno==EPERM || errno==EACCES) p->status = "denied";
+        p->status = missing_process(errno);
         return;
     }
     p->status = "identity_changed";
@@ -316,6 +321,31 @@ static void collect_process(process_sample *p) {
 }
 
 /* All paths relative to the already selected private run directory. */
+#ifdef PTM_METRIC_TEST
+int ptm_metric_missing_test(void) {
+    process_sample p={0};
+    p.counters.pid=getpid();
+    p.expected_birth=1;
+    collect_process(&p);
+    if (strcmp(p.status,"identity_changed") || p.rss!=PTM_NO_READING)
+        return 1;
+    p=(process_sample){0};
+    p.counters.pid=INT_MAX;
+    collect_process(&p);
+    if (strcmp(p.status,"denied_or_gone") || p.rss!=PTM_NO_READING)
+        return 2;
+    p=(process_sample){0};
+    collect_process(&p);
+    if (strcmp(p.status,"no_pid") || p.rss!=PTM_NO_READING)
+        return 3;
+    if (strcmp(missing_process(EPERM),"denied") || strcmp(missing_process(EACCES),"denied") ||
+        strcmp(missing_process(ESRCH),"denied_or_gone"))
+        return 4;
+    printf("I05 EPERM/EACCES denied, identity_changed, denied_or_gone and no_pid: RSS missing\n");
+    return 0;
+}
+#endif
+
 static FILE *read_file(const char *name) {
     int fd = open(name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
     if (fd < 0) return NULL;

@@ -276,6 +276,7 @@ int main(int argc, char **argv) {
     free(result);
     sql(db, "rollback to bad;release bad;update chosen set pair_attempt=2 where id in (21,22)");
     REQUIRE(!ptm_score_report(db, &result) && strstr(result, "RETRY_SENSITIVE"));
+    save("retry-sensitivity.json", result);
     free(result);
     sql(db, "update chosen set pair_attempt=1 where id in (21,22)");
     sql(db, "update chosen set pair_attempt=2 where id=11");

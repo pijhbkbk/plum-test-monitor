@@ -134,8 +134,11 @@ class Lab:
         data['steps'][1]['depends']=['p0']
         with self.run('blocked',data) as r:
             wait(lambda:(r/'done').exists())
-            subprocess.run([self.bin/'PlumTestMonitor','--panel',r,'--capture-status'],env=self.env,check=True,timeout=25)
-            require((r/'status.png').stat().st_size>1000,'blocked view')
+            if os.environ.get('PTM_OFFLINE_ONLY') == '1':
+                print('NOT_RUN: panel capture for blocked state, checking native state and archive')
+            else:
+                subprocess.run([self.bin/'PlumTestMonitor','--panel',r,'--capture-status'],env=self.env,check=True,timeout=25)
+                require((r/'status.png').stat().st_size>1000,'blocked view')
         state=read(r/'status.json')
         _,a,p,e=self.archive(r,'blocked')
         require([x['point'] for x in a]==['p0','p2'] and state['state']=='受阻' and
@@ -198,6 +201,30 @@ class Lab:
         require((self.root/'cuts.zip').read_bytes()==original,'overwritten export')
         self.record('exclusive',existing_file_unchanged=True)
 
+    def single_frame_mutation(self):
+        # Use an independent, disposable, fully signed fixture. Preserve its
+        # original file and ledger. Substitute only a copy of one projection.
+        with self.run('changed','metal-fixture') as copy:
+            wait(lambda:(copy/'done').exists(),120)
+            require(read(copy/'status.json')['completed']==34,'mutation reference')
+        _,reference,_,_=self.archive(copy,'unchanged-reference')
+        require(sum(int(row['eligible']) for row in reference)==34,'baseline projection')
+        path=copy/'attempts/11/raw/steady.csv'
+        retained=self.private/'unchanged-steady.csv'
+        path.rename(retained)
+        try:
+            path.write_bytes(retained.read_bytes()+b'1,2\n')
+            meta,bad,_,_=self.archive(copy,'changed')
+            require(meta['assembly_state']==1 and sum(int(row['eligible']) for row in bad)==32 and
+                    bad[10]['reason']=='score.evidence.changed' and
+                    bad[10]['eligible']==bad[11]['eligible']=='0','post-seal replacement')
+            require(sql(copy,"select sum(eligible) from attempts where id in (11,12)")[0][0]==2,
+                    'ledger mutation')
+        finally:
+            retained.replace(path)
+        require(self.archive(copy,'restored-reference')[1]==reference,'unmodified fixture restored')
+        self.record('changed',ineligible=[11,12],source_unchanged=True)
+
     def metal(self):
         message=self.cmd('preview',src/'plans/metal.json',bad=True)
         require('7200' in message and '7495' in message and 'C Editor' in message and
@@ -216,7 +243,21 @@ class Lab:
             require(len(a)==(34 if key=='shape' else 35) and sum(int(x['eligible']) for x in a[10:])==24,'arm totals')
             require(sum(row['kind']=='metal-seal' for row in e)==34,'seal count')
             require(all(not (r/'attempts'/x['id']/'receipt').exists() for x in a),'generic receipt')
-            require(all(x['image_sha']==self.pin['ptm-fixture'] for x in a),'target pin')
+            # The first five launch the fixture directly. Each visual step must
+            # launch the exact signed derivative of its own pinned source.
+            bound=read(r/'assembly/manifest.json')
+            require(all(x['image_sha']==self.pin['ptm-fixture'] for x in a[:5]),'editor fixture pin')
+            for row in a[5:]:
+                side='C' if row['point']=='C-service' else row['side']
+                source=self.bin.parent/'Helpers'/f'PTM-{side}.app/Contents/MacOS/PlumRTS'
+                target=r/'assembly'/side/'PlumRTS.app/Contents/MacOS/PlumRTS'
+                require(bound[side]['source_image_sha256']==hashlib.sha256(source.read_bytes()).hexdigest()
+                        and row['image_sha']==bound[side]['launch_image_sha256']
+                        ==hashlib.sha256(target.read_bytes()).hexdigest()
+                        and bound[side]['source_image_sha256']!=row['image_sha'],'signed target pin')
+                if row['arm_ok']=='1':
+                    require((r/'attempts'/row['id']/'raw/fixture-pack.sha256').read_text()==bound['pck_sha256'],
+                            'fixture opened different package')
             require(all((r/'attempts'/x['id']/name).is_dir() for x in a
                         for name in ('home','tmp','cache','config','data','runtime','state')),'isolated directories')
             root=self.root/key
@@ -236,16 +277,17 @@ class Lab:
             self.record(key,launches=len(a),initial=initial,final=final,receipts=markers,
                         qualified_engine=0,events=m['cutoff'])
             if key=='shape':
-                # A mutation belongs to an independent copy, never to a source run.
-                copy=self.private/'changed'
-                shutil.copytree(r,copy)
-                path=copy/'attempts/11/raw/steady.csv'
-                path.write_bytes(path.read_bytes()+b'1,2\n')
-                _,bad,_,_=self.archive(copy,'changed')
-                require(bad[10]['reason']=='score.evidence.changed' and
-                        bad[10]['eligible']==bad[11]['eligible']=='0','post-seal replacement')
-                require(sql(copy,"select sum(eligible) from attempts where id in (11,12)")[0][0]==2,'ledger mutation')
-                self.record('changed',ineligible=[11,12],source_unchanged=True)
+                # A copied tree necessarily has new clock inodes. This is a
+                # shared-provenance fault, not a single-frame mutation.
+                relocated=self.private/'relocated'
+                shutil.copytree(r,relocated)
+                copied,invalid,_,_=self.archive(relocated,'relocated')
+                require(copied['assembly_state']==-1 and copied['gaps']>0 and
+                        sum(int(row['eligible']) for row in invalid)==5 and
+                        all(row['reason']=='score.evidence.changed' for row in invalid[5:]),
+                        'relocated signed assembly was reused')
+                self.record('relocated',release_rejected=29,editor_preserved=5)
+                self.single_frame_mutation()
                 # Kill only this test's own in-flight export after mkstemp.
                 path=self.private/'cancelled.zip'
                 proc=subprocess.Popen([self.exe,'export',r,path,'all'],env=self.env,stdout=subprocess.DEVNULL)
@@ -277,6 +319,19 @@ class Lab:
                     self.action(r,'pause','-',0)
             m,a,p,e=self.archive(r,fault)
             require(not sum(int(x['eligible']) for x in a if x['id']==str(slot)), 'bad arm')
+            if fault == 'focus':
+                # Only an isolated failure. Do not reinterpret the fixture's
+                # incorrect starting focus as a proven end-of-run transition.
+                from audit_m32 import replay_control
+                folder = self.root/'focus-evidence'
+                unpack_run(self.root/'focus.zip', folder)
+                replay_control(folder)
+                observed = rows((folder/'smoke-observations.csv').read_bytes())
+                first, = [v for v in observed if int(v['id']) == slot]
+                require(first['process_symptom'] == 'proof.invalid' and first['scene'] == 'NA'
+                        and first['window_status'] == 'NA' and first['scored'] == '0',
+                        'uncorroborated smoke attribution')
+                require('场景证据' in (folder/'report.md').read_text(), 'missing smoke report')
             self.record(fault,point=a[slot-1]['point'],attempt=slot,result=row[0],reason=row[1],
                         raw=row[2],recovered=fault!='negative')
 

@@ -2,7 +2,21 @@
 
 用于 Apple Silicon 的原生 macOS 菜单栏应用。载入本地 JSON 计划，预览后启动。即使关闭菜单界面，独立的进程托管者仍能接收两路输出并回收目标。每次尝试都有自己的目录、启动记录和等待结果。第三次同点同类中断会生成待决请求，其他就绪项目继续。
 
-## M3 修订
+## R4 窗口生命周期与回放
+
+使用 `make OUT="$out" MODE=Release test-lifecycle` 在全新的绝对输出目录构建原生回放程序，验证双屏坐标、交接、退出、时限、GPU 采样语义与计分读者。输入均由测试生成。详见[运行方法、协议边界及撤回](docs/window-lifecycle.md)。
+
+## M3.2.1 装配边界候选
+
+每轮用新 OUT。Debug 和 Release 保留自制夹具及原有普通程序回归，禁止真实 Metal 执行。实际 Metal 专用构建用 `make OUT="$out" field`，产物在 Field，保留原现场确认和验签。此命令只构建监测器。参见[签名与回归边界](docs/pack-scope.md)。
+
+## M3.1 修订
+
+M3.1 使用 `r10-ptm-2` 和 `bundle_resources_v1`，从当场 C-export 的已提交结果组装一对签名应用。源模板、实启镜像、PCK 和时钟身份分别核验。上一代 Metal 原始计划仅供回查。详见[包内资源、身份与复验](docs/assembly.md)。
+
+`make OUT="$out" test-m31` 在已构建的 Release 上验证装配、签名、挂起核身、故障恢复和双包复算。`regression` 已包含此目标。测试只能使用自制 ARM64 夹具，独立注入程序不能执行真实计划。
+
+### M3 基础能力
 
 新增 [Metal 真实协议和隔离演练](docs/metal.md)、[双路看护](docs/watch.md) 和 [逐帧计分与复算](docs/score.md)。完整验证走隔离程序。真实模板只供预览和以后获准后的本机绑定，所有默认入口都不会启动引擎。
 

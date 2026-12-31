@@ -73,12 +73,14 @@ def read_idle(run):
 def stress(binary, out, run, version, log, env):
     marker = run / "panel-open.txt"
     previous = marker.read_bytes() if marker.exists() else b""
-    ui = subprocess.Popen([binary / "PlumTestMonitor", "--panel", run],
+    headless = os.environ.get("PTM_OFFLINE_ONLY") == "1"
+    ui = None if headless else subprocess.Popen([binary / "PlumTestMonitor", "--panel", run],
                           stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
     exports = []
     try:
-        until(lambda: marker.exists() and marker.read_bytes() != previous)
-        check(int(marker.read_text().split()[0]) == ui.pid, "wrong panel PID")
+        if not headless:
+            until(lambda: marker.exists() and marker.read_bytes() != previous)
+            check(int(marker.read_text().split()[0]) == ui.pid, "wrong panel PID")
         for i in (1, 2):
             dest = out / f"snapshot-{version}-{i}.zip"
             proc = subprocess.Popen([binary / "ptm", "export", run, dest, "all"],
@@ -90,17 +92,18 @@ def stress(binary, out, run, version, log, env):
             with zipfile.ZipFile(dest) as archive:
                 check(archive.testzip() is None and "manifest.json" in archive.namelist(),
                       "bad concurrent export")
-        check(ui.poll() is None, "panel lost")
+        if not headless:
+            check(ui.poll() is None, "panel lost")
     finally:
         for proc, _ in exports:
             if proc.poll() is None:
                 proc.terminate()
                 proc.wait(timeout=5)
-        if ui.poll() is None:
+        if ui is not None and ui.poll() is None:
             ui.terminate()
             ui.wait(timeout=8)
     check(not (run / "ui.pid").exists(), "UI did not detach")
-    return {"pid": ui.pid, "exit": ui.returncode,
+    return {"pid": ui.pid if ui else None, "exit": ui.returncode if ui else None,
             "archives": [hashlib.sha256(path.read_bytes()).hexdigest() for _, path in exports]}
 
 
@@ -165,7 +168,8 @@ def run_test(app, out):
     result = {"domain": "fixture", "run": status["run_id"], "attempts": 11,
               "measurements": snapshots, "last_minus_first": deltas}
     (out / "cycles.json").write_text(json.dumps(result, indent=2, sort_keys=True)+"\n", encoding="utf-8")
-    print("cycles: 11 attempts, 3 panel attachments, 6 concurrent exports", deltas)
+    panel = "panel NOT_RUN" if os.environ.get("PTM_OFFLINE_ONLY") == "1" else "3 panel attachments"
+    print(f"cycles: 11 attempts, {panel}, 6 concurrent exports", deltas)
 
 
 if __name__ == "__main__":

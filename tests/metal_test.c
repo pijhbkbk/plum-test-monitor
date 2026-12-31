@@ -87,9 +87,8 @@ static int exercise(const char *root, const char *dir, const char *point, const 
     }
     if (!store_file("project/.godot", "extension_list.cfg", "res://plum_clock.gdextension\n"))
         exit(2);
-    char *args[] = {"ptm-fixture",     "--headless",      "--test",      PTM_METAL_FILTER,
-                    "--reporters=xml", "--out=tests.xml", "--no-colors", NULL};
-    return ptm_metal_fixture(7, args);
+    extern int ptm_emit_unit(const char *);
+    return ptm_emit_unit(point);
 }
 static void files(const char *root) {
     EXPECT("positive XML", exercise(root, "xml", "C-tests", "") == 0 &&
@@ -134,10 +133,23 @@ static void files(const char *root) {
     EXPECT("empty context rejected before reading properties", !config(&c, "{}"));
     strlcpy(c.point, "smoke-pace-C", sizeof c.point);
     EXPECT("wrong side cannot select image", image_index(c.n, c.point) == -1);
+    EXPECT("no role on null point", !ptm_metal_spec(c.sql, NULL, 0));
+    EXPECT("invalid role never indexes source table", !ptm_metal_spec(c.sql, "invalid", 0));
+    EXPECT("no unspecified domain", !ptm_metal_spec(c.sql, "smoke-pace-A", -1));
     strlcpy(c.point, "smoke-pace-A", sizeof c.point);
     EXPECT("scene properties",
            run && field(c.sql, run, "$.start_config", config_text, sizeof config_text) &&
                config(&c, config_text));
+    const char *suffix = strstr(config_text, "[640,400]");
+    EXPECT("integer fixture points", suffix);
+    char serialized[4096];
+    const char *points[] = {"[640.0,400.0]", "[640.1,400.0]", "[640,399]", "[640,400,0]",
+                            "[640.00000000000001,400.0]", "[\"640\",400]"};
+    for (size_t i = 0; i < COUNT(points); ++i) {
+        snprintf(serialized, sizeof serialized, "%.*s%s%s", (int)(suffix-config_text),
+                 config_text, points[i], suffix+9);
+        EXPECT("Godot float syntax only at exact dimensions", config(&c,serialized) == (i == 0));
+    }
     EXPECT("smoke images", !shots(&c, dir, run));
     char *focused = strstr(config_text, "\"focused\":true");
     EXPECT("focus property", focused);
@@ -190,6 +202,7 @@ static void negative_frames(const char *root) {
     sqlite3_close(c.sql);
 }
 
+#include "smoke_prefix_test.h"
 int main(int argc, char **argv) {
     if (argc != 3)
         return 2;
@@ -200,6 +213,7 @@ int main(int argc, char **argv) {
     test_plan(argv[1]);
     strict_identity();
     negative_frames(root);
+    smoke_diagnostics(root);
     files(root);
     printf("metal unit checks=%d active_engine_processes_started=0 live_results=NOT_RUN\n", checks);
     return 0;

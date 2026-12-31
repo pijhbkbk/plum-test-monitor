@@ -90,6 +90,20 @@ void ptm_pair_finish(int id) {
         return;
     // Check the exact two process instances, original ordering and frozen plan
     // again at the single commit boundary. A previous handoff is not enough.
+    const char *identity = "a.image_sha=s.sha";
+    if (metal_plan)
+        identity =
+            "exists(select 1 from runtime_bindings b,assembly pack where b.attempt=a.id "
+            "and b.role=s.spec->>'side' and b.source_sha=s.sha and a.image_sha=b.launch_sha "
+            "and b.launch_sha=json_extract(pack.manifest,'$.'||b.role||'.launch_image_sha256') "
+            "and b.source_sha=json_extract(pack.manifest,'$.'||b.role||'.source_image_sha256') "
+            "and b.assembly_sha=pack.sha and pack.run=g.run and pack.plan_hash=c.hash "
+            "and b.pck=pack.pck and b.export_attempt=pack.export_attempt "
+            "and exists(select 1 from events e where e.attempt=a.id and e.kind='launch' "
+            "and e.detail->>'assembly_sha256'=pack.sha and e.detail->>'confirmed'=1 "
+            "and e.detail->>'sha'=a.image_sha and e.detail->>'argv_sha256'=b.argv_sha) "
+            "and (select count(distinct role) from runtime_bindings "
+            "where attempt in (g.first_id,g.second_id))=2)";
     int valid = ptm_int(
         "select count(*)=2 from pair_groups g join attempts a on a.id in(g.first_id,g.second_id) join "
         "steps s on s.id=a.point join control c on c.run=g.run and c.build=g.build and "
@@ -99,10 +113,10 @@ void ptm_pair_finish(int id) {
         "a.point=case when a.id=g.first_id then g.first_point else g.second_point end and "
         "s.unit=g.pair_id and coalesce(s.spec->>'mode','generic')=g.mode and "
         "a.phase='committed' and a.arm_ok=1 and a.pid>0 and a.birth>0 and a.reaped_ns>=a.started_mono "
-        "and a.raw=0 and a.boot=c.boot and a.stream_ok=1 and a.image_sha=s.sha and a.input_hash=c.hash "
+        "and a.raw=0 and a.boot=c.boot and a.stream_ok=1 and (%s) and a.input_hash=c.hash "
         "and exists(select 1 from events e where e.attempt=a.id and e.kind='handoff') and "
         "exists(select 1 from events e where e.attempt=a.id and e.kind='waitpid')",
-        id);
+        id, identity);
     if (!valid) {
         close_group(id, "retired", "identity-incomplete");
         ptm_sql(

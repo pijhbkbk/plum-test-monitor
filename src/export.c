@@ -1,3 +1,6 @@
+#include "assembly.h"
+#include "lifecycle/projection.h"
+#include "watch.h"
 #include "pairs.h"
 #include "ptm.h"
 #include "score.h"
@@ -164,10 +167,25 @@ static void metal_evidence(int id) {
         gap(id, -1, 0, -1, "metal-seal-unavailable");
     snprintf(src, sizeof src, "watch/windows/%d.jsonl", id);
     size_t count = 0;
-    char *windows = ptm_read(src, 16777216, &count);
+    bool project = !private_data && ptm_int("select protocol=3 from control");
+    char *windows = project ?
+        ptm_public_windows(home, id, ptm_int("select clock_dev from runtime_bindings where attempt=%d",id),
+                           ptm_int("select clock_inode from runtime_bindings where attempt=%d",id),&count)
+        : ptm_read(src, 32 << 20, &count);
     if (windows) {
         entry(src, windows, count);
         free(windows);
+    } else if (!access(src,F_OK))
+        gap(id,-1,0,-1,"windows-unavailable");
+    if (ptm_int("select protocol=3 from control") &&
+        ptm_int("select count(*) from runtime_bindings b join chosen c on b.attempt=c.id "
+                "where c.id=%d and c.arm_ok=1 and exists(select 1 from run_facts "
+                "where key='window_queue')",id)) {
+        snprintf(src,sizeof src,"watch/windows/%d.drain.json",id);
+        char *drain=ptm_read(src,1024,&count);
+        CHECK(drain && count>0 && !memchr(drain,0,count));
+        entry(src,drain,count);
+        free(drain);
     }
     const char *names[] = {"run.json", "steady.csv", "events.csv", NULL};
     for (int i = 0; names[i]; i++) {
@@ -194,12 +212,47 @@ static void metal_evidence(int id) {
         free(data);
     }
     if (private_data || simulated) {
-        if (private_data)
+        if (private_data) {
             artifact(id, "metal-input.json");
+            if (ptm_int("select protocol=3 from control")) {
+                char note[80];
+                snprintf(note, sizeof note, "verification-%lld.txt",
+                         ptm_int("select verification from chosen where id=%d",id));
+                artifact(id, note);
+            }
+        }
         artifact(id, "tests.xml");
     }
 }
-static void watch_evidence(void) {
+// Project the publication event at the requested cutoff. Range and single-arm
+// views may carry an earlier source receipt, never a later assembly or proof.
+static void assembly_evidence(int state, const ptm_assembly *a) {
+    table("bindings.csv",
+          "select b.attempt,b.role,b.source_sha,b.launch_sha,b.clock_sha,b.pck,"
+          "b.export_attempt,b.assembly_sha,b.argv_sha from runtime_bindings b "
+          "join chosen c on c.id=b.attempt where c.pid is not null order by b.attempt", 0);
+    if (!state)
+        return;
+    if (state < 0) {
+        gap(0, -1, 0, -1, "assembly-evidence-changed");
+        return;
+    }
+    entry("assembly/manifest.json", a->manifest, strlen(a->manifest));
+    entry("assembly/receipt.json", a->receipt, strlen(a->receipt));
+    table("assembly/publication.csv",
+          "select e.seq,e.wall_ns,e.mono_ns,b.sha,b.export_attempt,b.export_proof,b.pck "
+          "from assembly b join events e on e.seq=b.published_seq", 0);
+    char path[256];
+    snprintf(path, sizeof path, "attempts/%d/metal-result.json", a->origin.attempt);
+    size_t n = 0;
+    char *bytes = ptm_read(path, 8192, &n);
+    CHECK(bytes && n && !memchr(bytes, 0, n));
+    entry("assembly/export-result.json", bytes, n);
+    free(bytes);
+    if (private_data)
+        entry("assembly/identity.json", a->identities, strlen(a->identities));
+}
+static void watch_evidence(int m31) {
     size_t count = 0;
     char *first = ptm_read("watch/first-error.json", 65536, &count);
     if (first) {
@@ -208,6 +261,15 @@ static void watch_evidence(void) {
     }
     const char *names[] = {"watch/events.jsonl", "watch/markers-a.jsonl", "watch/markers-b.jsonl",
                            "watch/archive.jsonl", NULL};
+    if (m31 && ptm_int("select exists(select 1 from run_facts where key='observation_schema' and value='1')")) {
+        size_t n = 0;
+        char *records = ptm_read("watch/readers.jsonl", 16777216, &n);
+        if (records) {
+            entry("watch/readers.jsonl", records, n);
+            free(records);
+        } else
+            gap(0, -1, 0, -1, "reader-evidence-unavailable");
+    }
     for (int i = 0; names[i]; i++) {
         size_t n = 0;
         char *data = ptm_read(names[i], 16777216, &n);
@@ -329,6 +391,31 @@ static void samples(void) {
         gap(0, -1, 0, -1, "samples-unavailable");
     add("samples.csv", &b);
 }
+// Restrict the explanation to the selected event prefix. Historical failures
+// without corroboration stay unknown. Smoke checks never contribute scores.
+static void smoke_report(void) {
+    const char *query =
+        "select a.id,coalesce(nullif(a.reason,''),'NA') process_symptom,"
+        "coalesce(e.detail->>'scene_signature','NA') scene,"
+        "case when e.seq is not null then e.detail->>'window_reason' "
+        "when a.arm_ok=1 then 'verified' else 'NA' end window_status,0 scored "
+        "from chosen a left join selected e on e.attempt=a.id and e.kind='scene-observation' "
+        "where a.point like 'smoke-%' and a.phase='committed' order by a.id";
+    table("smoke-observations.csv", query, 0);
+    sqlite3_stmt *stmt = NULL;
+    CHECK(sqlite3_prepare_v2(db, query, -1, &stmt, NULL) == SQLITE_OK);
+    fputs("\n冒烟按进程症状累计重试。场景附注独立计数，不能授予窗口资格。"
+          "NA 代表本次投影缺少该项证据。冒烟不计入性能成绩。\n\n"
+          "|尝试|进程结果|场景证据|窗口资格或原因|计分|\n|---|---|---|---|---|\n", report.fp);
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+        fprintf(report.fp, "|%d|%s|%s|%s|否|\n", sqlite3_column_int(stmt, 0),
+                sqlite3_column_text(stmt, 1), sqlite3_column_text(stmt, 2),
+                sqlite3_column_text(stmt, 3));
+    CHECK(rc == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+}
+
 // A retrospective snapshot cannot copy the current materialized result.
 // Derive visible facts using the whole prefix, even when the requested
 // lower bound excludes the original launch. Only modify the temporary view.
@@ -398,6 +485,9 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
     if (!SAME(scope, "all"))
         cutoff = ptm_int("select max(seq) from selected");
     project_at_cutoff();
+    ptm_assembly assembly;
+    int m31 = metal_plan && ptm_int("select protocol=3 from control");
+    int assembly_state = m31 ? ptm_assembly_project(until_ns, &assembly) : 0;
     if (metal_plan)
         CHECK(ptm_score_project(db) == 0);
     if (!private_data) {
@@ -439,10 +529,19 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
                   "select c.*,s.unit,s.spec->>'side' as side,s.spec->>'mode' as mode,s.spec->>'stage' "
                   "as stage from chosen c join steps s on s.id=c.point order by c.id",
                   0);
-            table("processes.csv",
-                  "select a.id,a.pid,a.birth,a.boot,a.parent,s.sha,a.reaped_ns,a.raw,a.phase from "
-                  "chosen a join steps s on a.point=s.id where a.pid is not null order by a.id",
-                  0);
+            if (m31) {
+                table("processes.csv",
+                      "select a.id,a.pid,a.birth,a.boot,a.parent,a.image_sha sha,a.reaped_ns,a.raw,"
+                      "a.phase,s.sha source_image_sha256,a.image_sha launch_image_sha256,"
+                      "b.role,b.assembly_sha assembly_sha256,b.pck pck_sha256 from chosen a join steps s "
+                      "on s.id=a.point left join runtime_bindings b on b.attempt=a.id where "
+                      "a.pid is not null order by a.id", 0);
+                assembly_evidence(assembly_state, &assembly);
+            } else {
+                table("processes.csv",
+                      "select a.id,a.pid,a.birth,a.boot,a.parent,s.sha,a.reaped_ns,a.raw,a.phase from "
+                      "chosen a join steps s on a.point=s.id where a.pid is not null order by a.id", 0);
+            }
             const char *event =
                 "select "
                 "json_object('seq',seq,'wall_ns',wall_ns,'mono_ns',mono_ns,'offset_s',utc_offset,'boot'"
@@ -465,13 +564,7 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
                 const char *p = ptm_text("select body from plan");
                 entry("plan.json", p, strlen(p));
             } else if (metal_plan) {
-                const char *summary =
-                    ptm_text("select "
-                             "json_object('version',1,'adapter',body->>'adapter','profile',json(body->'"
-                             "profile'),'steps',(select "
-                             "json_group_array(json_object('id',id,'mode',spec->>'mode','side',spec->>'"
-                             "side','stage',spec->>'stage','unit',unit,'timeout_ms',spec->>'timeout_ms'"
-                             ")) from steps order by ord)) from plan");
+                const char *summary = ptm_text(PTM_SUMMARY_SQL);
                 entry("plan.json", summary, strlen(summary));
                 gap(0, -1, 0, -1, "bindings-private");
             } else
@@ -499,6 +592,8 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
         sqlite3_finalize(stmt);
     }
     if (!text && !csv) {
+        if (m31)
+            smoke_report();
         table("pairs.csv", "select * from projected_pairs order by rowid", 0);
         if (!legacy) {
             table("signatures.csv",
@@ -536,7 +631,7 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
                 gap(0, -1, 0, -1, "score-unavailable");
             free(json);
             if (SAME(scope, "all") && !access("finish", F_OK))
-                watch_evidence();
+                watch_evidence(m31);
         }
         int count = ptm_int("select count(*) from selected where kind='gap'");
         if (count) {
@@ -576,6 +671,21 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
                      "plan),'pair_schema',%d,'display','samples.csv','crash_index','not "
                      "collected') from control",
                      os, scope, from_ns, until_ns, cutoff, private_data, missing, legacy ? 1 : 2);
+        if (m31)
+            manifest = ptm_text("select json_set(%Q,'$.protocol',3,'$.window_queue',"
+                                "exists(select 1 from run_facts where key='window_queue'),"
+                                "'$.assembly_state',%d,"
+                                "'$.assembly_sha256',%Q)", manifest, assembly_state,
+                                assembly_state == 1 ? assembly.sha : NULL);
+        if (m31 && ptm_int("select exists(select 1 from run_facts "
+                           "where key='timing_schema' and value='1')"))
+            manifest = ptm_text("select json_set(%Q,'$.timing_schema',1)", manifest);
+        if (m31 && ptm_int("select exists(select 1 from run_facts "
+                           "where key='front_schema' and value='2')"))
+            manifest = ptm_text("select json_set(%Q,'$.front_schema',2)", manifest);
+        if (m31 && ptm_int("select exists(select 1 from run_facts "
+                           "where key='observation_schema' and value='1')"))
+            manifest = ptm_text("select json_set(%Q,'$.observation_schema',1)", manifest);
         entry("manifest.json", manifest, strlen(manifest));
         seal();
     } else {
@@ -586,7 +696,8 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
         // Detect replacement while preparing a report. The exclusive rename
         // is never reached for a mixed snapshot.
         int arms = ptm_int("select sum(arm_ok) from chosen");
-        if (ptm_score_project(db) || arms != ptm_int("select sum(arm_ok) from chosen")) {
+        if ((m31 && ptm_assembly_project(until_ns, &assembly) != assembly_state) ||
+            ptm_score_project(db) || arms != ptm_int("select sum(arm_ok) from chosen")) {
             fclose(out);
             unlink(temp);
             ptm_die("导出时原始帧发生变化，请核对原件");

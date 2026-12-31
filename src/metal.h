@@ -11,6 +11,22 @@
  * Run prepare before spawning, verify after wait and EOF outside transactions. */
 int ptm_metal_plan(const char *data, int fixture, char *why, size_t cap);
 int ptm_metal_prepare(const char *run, int id, int fixture, char *why, size_t cap);
+/* Secondary, non-scoring evidence for interrupted smoke runs. This is not
+ * proof of a drawable window, GPU submission, a crash, or a cause. */
+typedef enum {
+    PTM_SMOKE_UNCLASSIFIED,
+    PTM_SMOKE_DRAW_MISMATCH,
+    PTM_SMOKE_FOCUS_DRIFT
+} ptm_smoke_kind;
+typedef struct {
+    ptm_smoke_kind kind;
+    int last_frame;
+    bool end_focus_lost;
+    bool window_rejected;
+    char window_reason[96];
+} ptm_smoke_note;
+int ptm_metal_verify_noted(const char *run, int id, int fixture, char *why, size_t cap,
+                           ptm_smoke_note *note);
 int ptm_metal_verify(const char *run, int id, int fixture, char *why, size_t cap);
 int ptm_metal_path(const char *run, int id, const char *original, char path[PATH_MAX]);
 bool ptm_metal_short(const char *stage, int visible, int adopted, long long generation,
