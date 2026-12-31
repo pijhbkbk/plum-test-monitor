@@ -49,7 +49,7 @@ verify:
 	@set -e; plutil -lint "$(APP)/Contents/Info.plist"; for f in "$(BIN)"/*; do file "$$f"; lipo -archs "$$f"; test "$$(lipo -archs "$$f")" = arm64; otool -L "$$f"; codesign --verify --strict --verbose=2 "$$f"; shasum -a 256 "$$f"; done
 	codesign --verify --deep --strict --verbose=2 "$(APP)"
 RESULT ?= $(OUT)/checks-$(MODE)
-test: test-monitor-boundaries test-observation
+test: test-monitor-boundaries test-observation test-lifecycle
 	@mkdir -p "$(TMPDIR)" "$(RESULT)" "$(B)"
 	$(CC) $(FLAGS) src/common.c tests/core_test.c -lsqlite3 -o "$(B)/core-test"
 	"$(B)/core-test" > "$(RESULT)/core.log"
@@ -170,3 +170,28 @@ test-observation:
 	$(CC) $(FLAGS) -DPTM_WATCH_TEST tests/watch_reader_test.c $(OBSERVATION_SOURCES) -lsqlite3 -o "$(OBSERVATION_DIR)/reader"
 	"$(OBSERVATION_DIR)/reader" "$(OBSERVATION_DIR)/reader-data"
 	python3 -IB tests/audit_observation.py "$(OBSERVATION_DIR)"
+
+# Opt-in standalone replay. No linkage to the application or a live worker.
+.PHONY: lifecycle test-lifecycle
+LIFECYCLE_DIR := $(RESULT)/lifecycle
+LIFECYCLE_CFLAGS = -Isrc/lifecycle $(FLAGS) -DPTM_R4 -DPTM_R3_HANDOFF -DPTM_R2_FORMAL -DPG_TEST
+LIFECYCLE_ONE = $(LIFECYCLE_CFLAGS) -DPTM_PG_INTERNAL_ONLY
+LIFECYCLE_TWO = $(LIFECYCLE_CFLAGS) -DPTM_R4_DUAL -DPTM_PG_DUAL_PRIMARY -DPTM_PANEL_TEST
+
+lifecycle:
+	@mkdir -p "$(TMPDIR)" "$(RESULT)"
+	@mkdir -m 700 "$(LIFECYCLE_DIR)"
+	$(CC) $(LIFECYCLE_ONE) src/lifecycle/review.c src/lifecycle/window_trace.c src/adapter.c -lsqlite3 -o "$(LIFECYCLE_DIR)/ptm-r4-review"
+
+test-lifecycle: lifecycle
+	$(CC) $(LIFECYCLE_ONE) -DPTM_WATCH_TEST tests/lifecycle/vectors.c src/adapter.c -lsqlite3 -o "$(LIFECYCLE_DIR)/vectors"
+	$(CC) $(LIFECYCLE_ONE) tests/lifecycle/gpu.c -framework CoreFoundation -o "$(LIFECYCLE_DIR)/gpu"
+	$(CC) $(LIFECYCLE_ONE) tests/lifecycle/ordinary.c -o "$(LIFECYCLE_DIR)/ordinary"
+	$(CC) $(LIFECYCLE_ONE) tests/lifecycle/waiter.c -o "$(LIFECYCLE_DIR)/waiter"
+	@set -e; for stage in s f; do \
+	    extra=; if test "$$stage" = s; then extra=-DPTM_R4_SHORT; fi; \
+	    $(CC) $(LIFECYCLE_TWO) $$extra -DR2_PANEL_INDEX=1 -DR2_PANEL_X=256 -DR2_PANEL_Y=1080 -DR2_TARGET_ID=71 tests/lifecycle/two_panels.c -framework CoreGraphics -o "$(LIFECYCLE_DIR)/panel-i-$$stage"; \
+	    $(CC) $(LIFECYCLE_TWO) $$extra -DR2_PANEL_INDEX=0 -DR2_PANEL_X=0 -DR2_PANEL_Y=0 -DR2_TARGET_ID=91 tests/lifecycle/two_panels.c -framework CoreGraphics -o "$(LIFECYCLE_DIR)/panel-e-$$stage"; \
+	done
+	$(CC) $(LIFECYCLE_ONE) tests/lifecycle/projection.c -lsqlite3 -o "$(LIFECYCLE_DIR)/projection"
+	/bin/bash tests/lifecycle/check_inputs.sh "$(LIFECYCLE_DIR)"

@@ -29,7 +29,16 @@ ptm_gate ptm_gate_new(ptm_channel channel, uint64_t request, uint64_t generation
     switch (channel) {
     case PTM_HANDSHAKE:
     case PTM_REQUEST: end_ns = until(queued_ns, 240 * PTM_MS); break;
-    case PTM_TABLE: end_ns = until(queued_ns, 230 * PTM_MS); break;
+    case PTM_TABLE:
+#ifdef PTM_R4
+        /* queued_ns still identifies the actual datagram. Use the earlier
+         * point origin for its budget, never time spent in the queue twice. */
+        if(sample_ns>0 && sample_ns<=queued_ns)
+            end_ns=until(sample_ns,230*PTM_MS);
+#else
+        end_ns = until(queued_ns, 230 * PTM_MS);
+#endif
+        break;
     case PTM_R10_TABLE:
         if (created_ns >= queued_ns) end_ns = until(created_ns, 230 * PTM_MS);
         break;

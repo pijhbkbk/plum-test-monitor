@@ -2,6 +2,10 @@
 
 用于 Apple Silicon 的原生 macOS 菜单栏应用。载入本地 JSON 计划，预览后启动。即使关闭菜单界面，独立的进程托管者仍能接收两路输出并回收目标。每次尝试都有自己的目录、启动记录和等待结果。第三次同点同类中断会生成待决请求，其他就绪项目继续。
 
+## R4 窗口生命周期与回放
+
+使用 `make OUT="$out" MODE=Release test-lifecycle` 在全新的绝对输出目录构建原生回放程序，验证双屏坐标、交接、退出、时限、GPU 采样语义与计分读者。输入均由测试生成。详见[运行方法、协议边界及撤回](docs/window-lifecycle.md)。
+
 ## M3.2.1 装配边界候选
 
 每轮用新 OUT。Debug 和 Release 保留自制夹具及原有普通程序回归，禁止真实 Metal 执行。实际 Metal 专用构建用 `make OUT="$out" field`，产物在 Field，保留原现场确认和验签。此命令只构建监测器。参见[签名与回归边界](docs/pack-scope.md)。

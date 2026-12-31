@@ -1,4 +1,5 @@
 #include "assembly.h"
+#include "lifecycle/projection.h"
 #include "watch.h"
 #include "pairs.h"
 #include "ptm.h"
@@ -563,13 +564,7 @@ int ptm_export(const char *dest, const char *scope, const char *mode) {
                 const char *p = ptm_text("select body from plan");
                 entry("plan.json", p, strlen(p));
             } else if (metal_plan) {
-                const char *summary =
-                    ptm_text("select "
-                             "json_object('version',1,'adapter',body->>'adapter','profile',json(body->'"
-                             "profile'),'steps',(select "
-                             "json_group_array(json_object('id',id,'mode',spec->>'mode','side',spec->>'"
-                             "side','stage',spec->>'stage','unit',unit,'timeout_ms',spec->>'timeout_ms'"
-                             ")) from steps order by ord)) from plan");
+                const char *summary = ptm_text(PTM_SUMMARY_SQL);
                 entry("plan.json", summary, strlen(summary));
                 gap(0, -1, 0, -1, "bindings-private");
             } else
